@@ -1,0 +1,2371 @@
+#include "rmc.h"
+#include "savestate.h"
+#include "settings.h"
+#include "khnmc_rt.h"
+#include "khnmc_app.h"
+#include "frame_time.h"
+/* Scripted XInput pad 0; other input backends remain empty. Ranges are inclusive;
+ * gaps release all controls, and later lines win when ranges overlap.
+ * Two kinds of script (input/README.md):
+ *   frame-numbered  `FROM TO BUTTONS [lx ly]` lines, optionally `@hold FRAME until initial-state N` and `@clock game-frames`
+ *                   (tasks 5, 14): presses at fixed frame numbers.  Unchanged by task 27.
+ *   route           (task 27) steps that follow the GAME's state: `@wait COND`, `@press BUTTONS until COND`, `@select CURSOR N`,
+ *                   `@expect COND`, each followed by presses relative to the game frame in which its condition was met
+ *                   (`+A +B BUTTONS [lx ly]`).  Conditions are read by runtime/route_state.c at the end of every game frame; a
+ *                   condition that does not come within its time-out ends the run with a named fatal that says which state never
+ *                   came.  Everything is counted in game frames (calls of 0x105e10), nothing in wall time or presents.
+ *                   Task 29 adds `@goto X Z` (walks the player toward a point of the map with the left stick, camera-relative),
+ *                   `@select command-row N | command-id N` (the field command menu) and the player / menu / map / item conditions.
+ *   The two kinds cannot be mixed in one file (a named fatal at load). */
+#include <errno.h>
+#include <unistd.h>
+#include <limits.h>
+#include <sys/wait.h>
+#include <math.h>
+#include "route_state.h"
+#include "mod_config.h"
+#include "warp.h"
+#include "xion_swap.h"
+#include "autosave.h"
+#include "slot_disk.h"
+typedef struct { u16 buttons; u8 lt,rt; s16 lx,ly,rx,ry; } ScriptPad;
+_Static_assert(sizeof(ScriptPad)==12,"XINPUT_GAMEPAD layout");
+typedef struct { u64 start,end; ScriptPad pad; } InputRange;
+static InputRange *ranges;
+static size_t nranges;
+static int scripted;
+static ScriptPad last_pad;
+static u32 packet;
+static pthread_mutex_t input_lock=PTHREAD_MUTEX_INITIALIZER;
+/* host pad (2026-11-18, the iPhone): the platform shell's game controller as XInput pad 0.  KHNMC_INPUT=host turns it on when no input
+ * script is loaded and the run is not a selftest; the shell (runtime/ios/ios_main.m: GameController framework) writes the whole state
+ * with kh_input_host_pad_set from its own thread.  Unlike a script, it drives the right stick (the camera) too. */
+static _Atomic int host_nintendo;
+void kh_input_host_nintendo(int on){host_nintendo=on;}
+static int host_pad_on; static ScriptPad host_pad; static u64 host_pad_changes, host_pad_logged;
+static u16 host_latched;   /* review r9: buttons pressed since the last poll stay pressed for that poll (a tap shorter than a frame) */
+static u16 host_synced_faces;
+enum { ARENA_FACE_BUTTONS=0xf000, ARENA_GUARD_SHOULDER=0x100, ARENA_FACE_PRESS_LIMIT=4 };
+/* shortcut: keeps four pending samples, expand if ordinary play overruns the queue. */
+static ScriptPad host_face_presses[ARENA_FACE_PRESS_LIMIT];
+static unsigned host_face_press_count;
+static int host_chord,host_click,script_chord,consume_sticks;
+static u64 host_pressed,script_pressed;
+int kh_stick_step(int *state,u64 *start,unsigned buttons,u64 now){
+    if((buttons&0xc0)==0xc0){
+        if(!*state){*state=CHORD_PRESS; *start=now;}
+        if(now-*start>=600000000ull) *state=CHORD_HOLD;
+        return *state;
+    }
+    int click=*state==CHORD_PRESS && now-*start<600000000ull;
+    *state=CHORD_IDLE;
+    return click?CHORD_CLICK:CHORD_IDLE;
+}
+static int pad_source(void){ return scripted||host_pad_on; }
+static void host_pad_update(u16 buttons,u8 lt,u8 rt,s16 lx,s16 ly,s16 rx,s16 ry,int sync){
+    ScriptPad p={buttons,lt,rt,lx,ly,rx,ry};
+    pthread_mutex_lock(&input_lock);
+    ScriptPad previous=host_pad;
+    u16 was=previous.buttons;
+    if(memcmp(&p,&host_pad,sizeof p)){ host_pad=p; host_pad_changes++; }
+    if(sync){
+        host_synced_faces=buttons&0x3000;
+        host_latched&=~0x3000;
+        host_face_press_count=0;
+    }else host_synced_faces&=buttons;
+    u16 pressed=buttons&~was&~host_synced_faces;
+    host_latched|=pressed;
+    u16 faces=buttons&ARENA_FACE_BUTTONS&~host_synced_faces;
+    if(!sync && faces && ((pressed&(ARENA_FACE_BUTTONS|ARENA_GUARD_SHOULDER)) ||
+       (lt>=128 && previous.lt<128) || (rt>=128 && previous.rt<128))){
+        /* A trigger or shoulder can complete the chord already queued for this face. */
+        if(!host_face_press_count ||
+           ((faces&host_face_presses[host_face_press_count-1].buttons)!=faces && host_face_press_count<ARENA_FACE_PRESS_LIMIT))
+            host_face_press_count++;
+        host_face_presses[host_face_press_count-1]=(ScriptPad){.buttons=faces|(buttons&ARENA_GUARD_SHOULDER),.lt=lt,.rt=rt};
+    }
+    if(((buttons^was)&0xc0) && host_pad_on && !scripted &&
+       kh_stick_step(&host_chord,&host_pressed,buttons,kh_host_ns())==CHORD_CLICK) host_click=1;
+    int logit=was!=buttons && host_pad_logged<200; if(logit) host_pad_logged++;
+    pthread_mutex_unlock(&input_lock);
+    if(logit) fprintf(stderr,"kh: input: host pad buttons 0x%04x (lt %u rt %u, left %d,%d right %d,%d)\n",buttons,lt,rt,lx,ly,rx,ry);
+    /* the first full deflection of each trigger and stick direction is logged once (a controller check reads them; the button lines
+     * above show only button changes) */
+    static _Atomic unsigned seen; static const char *const what[]={"L2 / LT full","R2 / RT full","left stick left","left stick right",
+        "left stick down","left stick up","right stick left","right stick right","right stick down","right stick up"};
+    unsigned now=(lt>=200?1u:0)|(rt>=200?2u:0)|(lx<=-25000?4u:0)|(lx>=25000?8u:0)|(ly<=-25000?16u:0)|(ly>=25000?32u:0)
+                |(rx<=-25000?64u:0)|(rx>=25000?128u:0)|(ry<=-25000?256u:0)|(ry>=25000?512u:0);
+    unsigned fresh=now&~atomic_fetch_or(&seen,now);
+    for(int i=0;i<10;i++) if(fresh&(1u<<i)) fprintf(stderr,"kh: input: host pad first full deflection: %s (lt %u rt %u, left %d,%d right %d,%d)\n",what[i],lt,rt,lx,ly,rx,ry);
+}
+void kh_input_host_pad_set(u16 buttons,u8 lt,u8 rt,s16 lx,s16 ly,s16 rx,s16 ry){
+    host_pad_update(buttons,lt,rt,lx,ly,rx,ry,0);
+}
+void kh_input_host_pad_sync(u16 buttons,u8 lt,u8 rt,s16 lx,s16 ly,s16 rx,s16 ry){
+    host_pad_update(buttons,lt,rt,lx,ly,rx,ry,1);
+}
+int kh_input_host_test(int on){
+    int was=host_pad_on;
+    host_pad_on=on;
+    pthread_mutex_lock(&input_lock);
+    host_pad=(ScriptPad){0};
+    host_face_press_count=0;
+    host_latched=host_synced_faces=0;
+    pthread_mutex_unlock(&input_lock);
+    return was;
+}
+/* TASK41 (docs/IOS-SHELL.md "Leaving the screen" step 5): the host pad neutral, as XInputGetState reports a pad with nothing held.  A
+ * button held when the app left the screen must not stay held: its release may never arrive.  The latched taps are dropped too (a tap
+ * just before the lock must not fire after the resume).  Returns the buttons that were held or latched, | 0x10000 when a stick or trigger was off centre (0 = it was neutral already). */
+unsigned kh_input_host_pad_neutral(void){
+    pthread_mutex_lock(&input_lock);
+    u16 was=host_pad.buttons|host_latched;
+    for(unsigned i=0;i<host_face_press_count;i++) was|=host_face_presses[i].buttons;
+    int moved=host_pad.lt||host_pad.rt||host_pad.lx||host_pad.ly||host_pad.rx||host_pad.ry;
+    if(was||moved) host_pad_changes++;
+    host_pad=(ScriptPad){0};
+    host_face_press_count=0;
+    host_latched=host_synced_faces=0; host_chord=host_click=0; pthread_mutex_unlock(&input_lock);
+    if(was||moved) fprintf(stderr,"kh: input: host pad set neutral (buttons 0x%04x were held or latched%s)\n",was,moved?", a stick or trigger was off centre":"");
+    return (unsigned)was|(moved?0x10000u:0u); }
+void kh_input_host_pad_get(u16 *buttons,u16 *latched,s16 *lx){ pthread_mutex_lock(&input_lock); if(buttons) *buttons=host_pad.buttons; if(latched) *latched=host_latched; if(lx) *lx=host_pad.lx; pthread_mutex_unlock(&input_lock); }   /* selftest */
+extern _Atomic u64 gfx_presents;
+static const char *button_names[]={"DPAD_UP","DPAD_DOWN","DPAD_LEFT","DPAD_RIGHT","START","BACK","LSTICK","RSTICK","LB","RB",NULL,NULL,"A","B","X","Y","LT","RT"};
+static int number(const char *s,long long lo,long long hi,long long *v){
+    char *end; errno=0; *v=strtoll(s,&end,10); return !errno && end!=s && !*end && *v>=lo && *v<=hi;
+}
+/* `@hold FRAME until initial-state N` : script frames >= FRAME are not sampled before the Initial Settings screen has reached state N.
+ * The script clock is the present counter, but the game thread's progress per present depends on the machine's load (the render
+ * thread keeps presenting while the game thread boots): a confirm press scripted for present 180 misses a screen that only reaches
+ * its prompt at present 186, and the route then loops in the settings menu for the whole run.  With a hold the script waits at
+ * FRAME-1 and is delayed by exactly the lateness; a run that reaches the state in time is sampled exactly as without the line. */
+static long long hold_frame=-1; static int hold_state=-1; static _Atomic long long hold_shift; static _Atomic int hold_released;
+/* `@hold FRAME until initial-state N [timeout T]` (task 31, the 2026-11-17 review): a hold that is not released by present FRAME-1+T
+ * ends the run with the named fatal `input-hold-timeout` (before, it waited for ever and the run still exited 0).  T counts presents,
+ * the clock of a frame-numbered script before its release; the default is generous (the state comes at present 100..200 on this
+ * machine, later only under load). */
+#define HOLD_TIMEOUT_DEFAULT 6000
+static long long hold_timeout=HOLD_TIMEOUT_DEFAULT; static unsigned hold_line;
+/* `@clock game-frames` (needs a hold): after the hold is released the script advances with the GAME thread's frames instead of
+ * presents.  A game frame = one call of 0x105e10, which the end-of-frame task 0x1548e0 / 0x154740 makes once per frame and the
+ * settings menu's own loop (0x4edef9, nested inside one such call) once per iteration.  One game frame is one present on
+ * an idle machine, so a script written in presents keeps its meaning; on a loaded machine the game thread makes fewer frames than
+ * the render thread presents, and a script clocked by presents runs ahead of the menus it is driving. */
+static int clock_game; static _Atomic u64 game_frames; static _Atomic long long clock_sf0, clock_gf0; static _Atomic u64 last_script_frame;
+/* KH_RUN_GAME_FRAMES=n ends the run (exit 0, with the reports) when the game thread has made n frames: a route length that does not
+ * depend on the machine's load, unlike KH_RUN_SECONDS, which then only serves as the watchdog. */
+static u64 run_game_frames;
+u64 kh_game_frames(void){ return atomic_load(&game_frames); }      /* frames the game thread has made (diagnostic logs) */
+static void route_tick(KCtx *g,u64 n);                                /* task 27: the route's steps, once per game frame */
+static void hold_check(KCtx *g,u64 present);                          /* task 31 review: the hold's time-out */
+#include "flight.h"
+struct flight_pad kh_flight_pad(void) {
+    pthread_mutex_lock(&input_lock);
+    struct flight_pad pad = {last_pad.buttons,last_pad.lt,last_pad.rt,last_pad.lx,last_pad.ly};
+    pthread_mutex_unlock(&input_lock);
+    return pad;
+}
+u16 kh_input_buttons(void){
+    pthread_mutex_lock(&input_lock); u16 buttons=last_pad.buttons; pthread_mutex_unlock(&input_lock); return buttons;
+}
+void orig_f_105e10(KCtx *g);
+void f_105e10(KCtx *g){
+    if(kh_cut_enabled) kh_cut_frame(g,atomic_load(&game_frames)+1);
+    kh_game_frame_step(g);
+}
+/* NMC V0.20 lines 7505–7516. Check the low halfword exactly as the EE joker does.
+   The upper bytes can contain an independent pause lock. */
+static void ending_pause_frame(KCtx *g){
+    static int enabled = -1;
+    if(enabled < 0){
+        extern int kh_tweak_boolean(KCtx *,const char *,int);
+        enabled = kh_tweak_boolean(g,"KHNMC_RMC_ENDING_PAUSE",kh_rmc_find("rmc-package-1") != NULL);
+    }
+    if(!enabled || rd16(g,GS_BASE+0xabb878) != 2) return;
+    u16 room = rd16(g,GS_BASE+0x717008);
+    u16 event = rd16(g,GS_BASE+0x717010);
+    if(room == 0x1412 && event == 74)
+        wr8(g,GS_BASE+0x9ab540+0x24f,0); /* TWTNW progress 0x4878 through 0x487f */
+    else if(room != 1 || event <= 50 || event >= 62)
+        return;
+    wr8(g,GS_BASE+0xabb878,0);
+}
+void kh_game_frame_step(KCtx *g){
+    ending_pause_frame(g);
+    u64 n=atomic_fetch_add(&game_frames,1)+1;
+    extern int kh_phase_title_alive(void);
+    int title=KH_TITLE_CLOSED;
+    if(kh_phase_title_alive()){
+        if(guest_return_addr(g)==GS_BASE+0x4edefe) title=KH_TITLE_SETTINGS;
+        else if(kh_route_cond_eval(g,KR_TITLE_MENU,0,n,NULL)) title=KH_TITLE_LIST;
+    }
+    kh_menu_title(title);
+    kh_frame_time(g,n);
+    extern void kh_settings_frame(KCtx *,uint64_t); kh_settings_frame(g,n);
+    extern void kh_ps2_castle_frame(KCtx *); kh_ps2_castle_frame(g);
+    extern void kh_form_rewards_frame(KCtx *); kh_form_rewards_frame(g);   /* T101: PS2 growth rewards of Bladeless / Light & Dark */
+    extern void kh_retry_frame(KCtx *); kh_retry_frame(g);
+    extern void kh_shortcut_frame(KCtx *); kh_shortcut_frame(g);
+    extern void kh_test_resize_frame(u64); kh_test_resize_frame(n);
+    { extern void kh_idtable_game_frame(u64); kh_idtable_game_frame(n); extern void kh_moose_game_frame(KCtx *); kh_moose_game_frame(g); }
+    if(kh_xion_enabled){
+        kh_xion_frame(g,kh_input_buttons());
+    }
+    kh_route_state_tick(g,n); route_tick(g,n); hold_check(g,atomic_load(&gfx_presents));
+    { extern void kh_loadwatch_frame(KCtx *,u64); kh_loadwatch_frame(g,n); }   /* the always-on loading-screen watchdog (loadwatch.c) */
+    if(run_game_frames && n>=run_game_frames){ extern void kh_exit_process(int); kh_warn("input: KH_RUN_GAME_FRAMES=%llu reached, ending the run",(unsigned long long)run_game_frames); kh_exit_process(0); }
+    orig_f_105e10(g);
+}
+long long kh_phase_initial_first(int state);
+static u64 script_frame(u64 present){
+    if(hold_frame<0) return present;
+    if(!atomic_load(&hold_released)){
+        long long first=kh_phase_initial_first(hold_state);
+        if(first<0) return present<(u64)hold_frame?present:(u64)hold_frame-1;
+        long long shift=first>hold_frame-1?first-(hold_frame-1):0; int z=0;
+        atomic_store(&hold_shift,shift);
+        atomic_store(&clock_sf0,(long long)present-shift>0?(long long)present-shift:0); atomic_store(&clock_gf0,(long long)atomic_load(&game_frames));
+        if(atomic_compare_exchange_strong(&hold_released,&z,1))
+            fprintf(stderr,"kh: scripted XInput: hold at script frame %lld released: InitialSetting state %d first seen at present %lld, script delayed by %lld presents%s\n",hold_frame,hold_state,first,shift,clock_game?"; from here the script follows game frames":"");
+    }
+    if(clock_game){ long long f=atomic_load(&clock_sf0)+((long long)atomic_load(&game_frames)-atomic_load(&clock_gf0)); return f>0?(u64)f:0; }
+    long long sh=atomic_load(&hold_shift); return present>(u64)sh?present-(u64)sh:0;
+}
+u64 kh_input_game_frames(void){ return atomic_load(&game_frames); }
+static char route_path[512];
+/* the hold's time-out (see HOLD_TIMEOUT_DEFAULT): checked on every pad poll and at the end of every game frame.  A state that has been
+ * seen counts as a release even before the next poll performs it. */
+static void hold_check(KCtx *g,u64 present){
+    if(!scripted || hold_frame<0 || atomic_load(&hold_released) || kh_phase_initial_first(hold_state)>=0) return;
+    if(present+1<(u64)hold_frame+(u64)hold_timeout) return;                      /* present < FRAME-1+T */
+    int kh_phase_initial_alive(void); int kh_phase_initial_state(void);
+    kh_fatal(g,"input-hold-timeout: %s line %u `@hold %lld until initial-state %d`: the Initial Settings screen did not reach state %d within %lld presents "
+               "of script frame %lld (now present %llu, game frame %llu; the Initial Settings screen %s%d); the script's frames from %lld on would never be played",
+             route_path,hold_line,hold_frame,hold_state,hold_state,hold_timeout,hold_frame-1,(unsigned long long)present,(unsigned long long)atomic_load(&game_frames),
+             kh_phase_initial_alive()?"runs, state ":"does not run, last state ",kh_phase_initial_state(),hold_frame);
+}
+/* ---- task 27: route steps ----------------------------------------------------------------------------------------------------
+ * A step starts at the end of a game frame (a "tick", the 0x105e10 hook) and reads its condition there.  Game frame numbers: the
+ * tick that ends frame F carries n = F+1 (the counter after the increment); the pad that tick computes is the pad of the NEXT frame,
+ * counter n.  A step met at tick n has its anchor at counter n-1 (the frame in which the state was seen): `+A +B` presses counters
+ * anchor+A .. anchor+B, so `+1` is the very next frame (A >= 1 is required).  The next step starts at the tick that ends the first
+ * frame after the last relative press, a frame with nothing pressed: two steps' presses are always separated by at least one
+ * released frame, so the game sees every press as a new one.  A step without relative lines hands over in the same tick, unless the
+ * frame that just ended had a button or trigger down (review U35 routes n=4: `@press A until field` then `@wait field` + `+1 +1 A` was
+ * one continuous A): then the next frame is released first, and the next step starts at the tick that ends it.  The stick alone does
+ * not count, so a chain of @goto steps keeps walking. */
+typedef struct { int kind, arg, neg; } Cond;
+enum { ST_WAIT, ST_PRESS, ST_SELECT, ST_EXPECT, ST_GOTO, ST_FIGHT, ST_SKIP, ST_TALK, ST_REACT, ST_WARP, ST_WARPLIST };   /* task 33: the debug warp (runtime/warp.c) */
+static const char *st_name[]={"@wait","@press","@select","@expect","@goto","@fight","@skip","@talk","@react","@warp","@warp list"};
+typedef struct { u64 a,b; ScriptPad pad; } RelRange;
+typedef struct { int type; Cond c; ScriptPad pad, held; u64 every, hold, timeout; unsigned line; char text[160]; RelRange *rel; size_t nrel; u64 maxb;
+                 u64 started, met, waited;
+                 float gx, gz, radius; u64 stall; int has_until, to_enemy; u64 stable;
+                 int to_object; char obj_name[40];       /* task 31: @goto object NAME (the nearest object with that objentry model name) */
+                 int open_save_menu;
+                 int slot_command, slot_issued; /* Route commands stay consumed when a load rewinds the route. */
+                 int only;                               /* task 31: @if-difficulty N: -1 = always */
+                 int react_id;                           /* task 31: @react [id N]: only this reaction command is answered (-1 = any) */
+                 KhWarpTarget *warp; size_t nwarp, warp_i; u64 settle; } Step;   /* @warp / @warp list (task 33): the places, the next one, frames the field must stay up */   /* @talk: frames `until` must hold in a row */   /* @goto: target (or the nearest enemy), radius, frames without progress, `until` in c */
+static Step *steps; static size_t nsteps;
+#define ARG_DIFFICULTY (-2)                /* a condition argument `difficulty`: the route's difficulty (@difficulty N or KHNMC_ROUTE_DIFFICULTY) */
+static int route_difficulty=-1; static const char *route_difficulty_from="";
+static size_t cur_step; static int step_phase;            /* 0 not started, 1 waiting / pressing, 2 relative presses */
+static u64 step_t0, step_anchor; static int route_done; static KhRouteBase step_base;
+static ScriptPad route_pad;                               /* the pad of the next frame (counter = game_frames), written by route_tick */
+static long long sel_from=-1, sel_until=-1; static int sel_dir, sel_v0;
+static int (*cond_fn)(KCtx *,int,int,u64,const KhRouteBase *)=kh_route_cond_eval;   /* the selftest replaces these with recorders */
+static int (*cursor_fn)(KCtx *,int)=kh_route_cursor;
+static int (*target_fn)(KCtx *,int,int)=kh_route_cursor_target;
+static int (*pos_fn)(KCtx *,float *,float *,float *,float *)=kh_route_player_pos;
+static int (*yaw_fn)(KCtx *,float *)=kh_route_camera_yaw;
+static int (*enemy_fn)(KCtx *,float,float,float *,float *,float *)=kh_route_enemies;
+/* @goto (task 29): progress bookkeeping of the running step and the stick it computed for the next frame */
+#define GOTO_PROGRESS 10.0f                                   /* the distance must shrink by this much (map units) to count as progress */
+#define FIGHT_SETBACK 50.0f                                   /* @fight: a distance this much above the closest one starts a new approach (task 30: a knock-back
+                                                                 made the first version time a walk of 1,000 units against a closest distance of 166 seen before it) */
+static float goto_best, goto_d, goto_x, goto_z, goto_cam, goto_tx, goto_tz; static u64 goto_best_at; static int goto_seen, goto_have_cam; static s16 goto_lx, goto_ly;
+/* @fight (task 30): A pressed for the next frame, enemies seen at the last tick (-1 = no map), A presses made (new presses) */
+static int fight_a, fight_enemies; static u64 fight_presses, fight_pages;
+/* @skip (task 30): the button pressed for the next frame, frames it stays pressed, released frames before the next press, and counts */
+#define SKIP_ROW 5                                            /* the pause screen's "skip the event" row id (row 6 continues) */
+static u16 skip_btn; static int skip_hold, skip_gap; static u64 skip_starts, skip_skips, skip_moves, skip_pages;
+/* @talk (task 30): `until` held this many frames in a row; A presses made while a message waited */
+static u64 talk_run, talk_presses; static int talk_msg;
+static int (*pause_fn)(KCtx *,KhPauseMenu *)=kh_route_pause_menu;
+/* task 31: @goto object (objects of that name: count and the nearest), @react (the reaction rows; Y presses made, the command seen last) */
+static int (*object_fn)(KCtx *,const char *,float,float,float *,float *,float *)=kh_route_objects_named;
+static int (*reaction_fn)(KCtx *,KhReaction *)=kh_route_reaction;
+static int (*react_name_fn)(KCtx *,const KhReaction *,char *,size_t)=kh_route_reaction_target;
+static int goto_noobj; static u64 react_presses; static int react_seen; static float goto_ox, goto_oz;   /* where the object stood when the closest distance was taken */
+/* review of task 31: a press whose frame has not been checked yet; game frames with an offer of what the step answers (answerable or not)
+ * and why the one seen last could not be answered */
+static int react_landing; static u64 react_open, react_shut; static const char *react_why;
+#define REACT_BUTTON 0x8000                                   /* Y on an XInput pad: the reaction button (triangle on the PS2) */
+static int warp_watching; static int warp_seq;            /* task 33: a warp of the current step is being watched; warps begun in this run */
+#define WARP_LIST_STOPPED_EXIT 6                          /* `@warp list`: a place did not come back to the field, the run ends here (tools/room_sweep.sh goes on) */
+static int route_exit_at_end;                             /* KHNMC_ROUTE_END=exit: the run ends (exit 0, with the reports) when the route is done */
+u64 kh_phase_damage_hits(void);
+/* a condition's value after its `not`: 1 holds, 0 does not, -1 its reader cannot read the state now (KR_UNREADABLE): then neither the
+ * condition nor its negation holds (review of task 31: `not` was applied to a failed read, so `@expect not item-slot 1` passed on a
+ * sheet nobody could read); a waiting step goes on waiting, an @expect is the named fatal route-condition-unreadable */
+static int cond_val(KCtx *g,const Cond *c,u64 n){ int v=cond_fn(g,c->kind,c->arg,n,&step_base); if(v<0) return -1; v=v!=0; return c->neg?!v:v; }
+static int cond_true(KCtx *g,const Cond *c,u64 n){ return cond_val(g,c,n)>0; }
+static void route_fatal_state(KCtx *g,u64 n,const char *name,const Step *s,const char *what){
+    char st[1100]; kh_route_state_summary(g,n,st,sizeof st);
+    kh_fatal(g,"%s: %s line %u `%s`: %s (step %zu of %zu, started at game frame %llu, now game frame %llu, present %llu); game state now: %s",
+             name,route_path,s->line,s->text,what,cur_step+1,nsteps,(unsigned long long)s->started,(unsigned long long)n,(unsigned long long)atomic_load(&gfx_presents),st);
+}
+static void step_met(Step *s,u64 n,u64 anchor){
+    s->met=n; s->waited=n-s->started; step_anchor=anchor; step_phase=2;
+    fprintf(stderr,"kh: route: step %zu/%zu line %u `%s` met at game frame %llu (present %llu, after %llu game frames)\n",cur_step+1,nsteps,s->line,s->text,
+            (unsigned long long)n,(unsigned long long)atomic_load(&gfx_presents),(unsigned long long)s->waited);
+}
+static void route_tick(KCtx *g,u64 n){
+    if(!nsteps || route_done) return;
+    for(int guard=0;guard<=(int)nsteps+1;guard++){
+        if(cur_step>=nsteps){
+            route_done=1; memset(&route_pad,0,sizeof route_pad);
+            fprintf(stderr,"kh: route: all %zu steps done at game frame %llu (present %llu)\n",nsteps,(unsigned long long)n,(unsigned long long)atomic_load(&gfx_presents));
+            if(route_exit_at_end){ extern void kh_exit_process(int); kh_warn("input: KHNMC_ROUTE_END=exit: the route is done, ending the run"); kh_exit_process(0); }
+            return;
+        }
+        Step *s=&steps[cur_step];
+        /* The baseline of the counting conditions (frames N, hits N, item-uses N, item-drain, item-heal) is taken when a step starts,
+         * EXCEPT for an @expect: it reads in the very tick it starts, so a baseline of its own would always count zero events (`@expect
+         * item-drain` could never pass, `@expect not item-drain` never fail: the 2026-11-17 review).  An @expect keeps the baseline of
+         * the last step before it that is not an @expect: it checks what that step brought about (`@press A until item-uses 1` then
+         * `@expect item-drain`).  Before any such step the baseline is the start of the run. */
+        if(step_phase==0){ step_phase=1; step_t0=n; if(s->type!=ST_EXPECT) kh_route_base_now(n,&step_base); s->started=n; sel_from=sel_until=-1;
+                           goto_best=1e30f; goto_best_at=n; goto_seen=0; goto_lx=goto_ly=0; fight_a=0; fight_enemies=0; fight_presses=0; fight_pages=0; skip_btn=0; skip_hold=skip_gap=0; skip_starts=skip_skips=skip_moves=skip_pages=0; talk_run=talk_presses=0; talk_msg=0; goto_noobj=0; react_presses=0; react_seen=-1; goto_ox=goto_oz=1e30f;
+                           react_landing=0; react_open=react_shut=0; react_why=NULL; }
+        if(step_phase==1){
+            int cv=s->type==ST_GOTO||s->type==ST_FIGHT||s->type==ST_SKIP||s->type==ST_TALK||s->type==ST_REACT||s->type==ST_WARP||s->type==ST_WARPLIST?0:cond_val(g,&s->c,n), ok=cv>0;   /* @goto / @fight / @skip / @talk / @react read their `until` themselves; @warp has none */
+            if(s->type==ST_EXPECT){
+                if(cv<0) route_fatal_state(g,n,"route-condition-unreadable",s,"the state this condition reads cannot be read now (no field player or status sheet, no command menu, no item slots): neither it nor its negation can be checked");
+                if(!ok) route_fatal_state(g,n,"route-expect-failed",s,"the game is not in this state");
+                step_met(s,n,n-1);
+                { char st[1100]; kh_route_state_summary(g,n,st,sizeof st); fprintf(stderr,"kh: route: @expect line %u read at game frame %llu: %s\n",s->line,(unsigned long long)n,st); } }   /* what it read: the evidence in the log */
+            else if(s->type==ST_WAIT && ok){
+                if(s->open_save_menu){
+                    if(rd8(g,GS_BASE+0x9006b0) || rd64(g,GS_BASE+0x9ba928) || rd8(g,GS_BASE+0x9ba8d1))
+                        route_fatal_state(g,n,"route-save-menu-busy",s,"a menu or map jump is active");
+                    KCtx call=*g;
+                    kh_call(&call,GS_BASE+0x2e4950,1,0,0,0); /* menu table 0x5ba190 selects the game's save UI */
+                }
+                if(s->slot_command && !s->slot_issued){
+                    if(kh_cut_menu_request(s->slot_command<0,abs(s->slot_command)))
+                        route_fatal_state(g,n,"route-slot-unavailable",s,"numbered slot command refused");
+                    s->slot_issued=1;
+                }
+                step_met(s,n,n-1);
+            } else if(s->type==ST_WAIT){ /* condition still pending */ }
+            else if(s->type==ST_PRESS){
+                int pressed_last=n-1>=step_t0 && (n-1-step_t0)%s->every<s->hold;
+                if(ok) step_met(s,n,pressed_last?n:n-1);        /* keep one released frame before the next press */
+            } else if(s->type==ST_GOTO){                       /* walk toward (gx, gz): met within the radius, or when `until` holds */
+                int pressed_last=goto_lx||goto_ly; float x,y,z,h,cy;
+                goto_lx=goto_ly=0;
+                if(s->has_until && cond_true(g,&s->c,n)) step_met(s,n,pressed_last?n:n-1);
+                else if(pos_fn(g,&x,&y,&z,&h)){
+                    float tx=s->gx,tz=s->gz; int none=0;
+                    if(s->to_enemy){ float ex=0,ez=0,ed=0; int ne=enemy_fn(g,x,z,&ex,&ez,&ed); if(ne<=0) none=1; else { tx=ex; tz=ez; } goto_tx=tx; goto_tz=tz; }
+                    goto_noobj=0;
+                    if(s->to_object){ float ex=0,ez=0,ed=0; int no=object_fn(g,s->obj_name,x,z,&ex,&ez,&ed); if(no<=0) goto_noobj=1; else { tx=ex; tz=ez; goto_tx=tx; goto_tz=tz; } }
+                    float d=hypotf(x-tx,z-tz); goto_seen=1; goto_x=x; goto_z=z;
+                    if(goto_noobj){ }                                                  /* no object of that name (yet): stand, the stall clock runs: a named fatal, never a walk to nowhere */
+                    else { goto_d=d;
+                    if(d+GOTO_PROGRESS<=goto_best || (s->to_object && hypotf(tx-goto_ox,tz-goto_oz)>=GOTO_PROGRESS)){ goto_best=d; goto_best_at=n; goto_ox=tx; goto_oz=tz; }   /* task 31: an object that moves on (a guide who keeps his distance) is followed, not a stall */
+                    if(none || d<=s->radius) step_met(s,n,pressed_last?n:n-1);      /* @goto enemy: no enemy left = nothing to walk to */
+                    else if((goto_have_cam=yaw_fn(g,&cy))){ goto_cam=cy; kh_route_goto_stick(x,z,tx,tz,cy,d<2.0f*s->radius?0.6f:1.0f,&goto_lx,&goto_ly); } }
+                }
+                if(step_phase==1 && n-goto_best_at>=s->stall){
+                    char what[400];
+                    if(goto_seen && goto_noobj) snprintf(what,sizeof what,"no object named %s is in the object list (for %llu game frames without progress): the player is at (%.0f, %.0f)",s->obj_name,(unsigned long long)s->stall,goto_x,goto_z);
+                    else if(goto_seen && s->to_object) snprintf(what,sizeof what,"no progress toward the object %s (%.0f, %.0f) for %llu game frames: the player is at (%.0f, %.0f), %.0f away; the closest was %.0f at game frame %llu; camera yaw %s%.3f",
+                                           s->obj_name,goto_tx,goto_tz,(unsigned long long)s->stall,goto_x,goto_z,goto_d,goto_best,(unsigned long long)goto_best_at,goto_have_cam?"":"(unreadable) ",goto_cam);
+                    else if(goto_seen) snprintf(what,sizeof what,"no progress toward %s(%.0f, %.0f) for %llu game frames: the player is at (%.0f, %.0f), %.0f away; the closest was %.0f at game frame %llu; camera yaw %s%.3f",
+                                           s->to_enemy?"the nearest enemy ":"",s->to_enemy?goto_tx:s->gx,s->to_enemy?goto_tz:s->gz,(unsigned long long)s->stall,goto_x,goto_z,goto_d,goto_best,(unsigned long long)goto_best_at,goto_have_cam?"":"(unreadable) ",goto_cam);
+                    else snprintf(what,sizeof what,"the player's position could not be read for %llu game frames (no field player)",(unsigned long long)s->stall);
+                    route_fatal_state(g,n,"route-goto-stalled",s,what);
+                }
+            } else if(s->type==ST_TALK){                       /* answer message windows with A until COND has held `stable` frames in a row */
+                int pressed_last=skip_btn!=0; Cond msg={KR_MESSAGE,-1,0};
+                talk_run=cond_true(g,&s->c,n)?talk_run+1:0; talk_msg=cond_true(g,&msg,n);
+                if(talk_run>=s->stable){ skip_btn=0; step_met(s,n,pressed_last?n:n-1); }
+                else if(skip_hold>0) skip_hold--;
+                else if(skip_gap>0){ skip_btn=0; skip_gap--; }
+                else if(talk_msg){ skip_btn=0x1000; talk_presses++; skip_hold=(int)s->hold-1; skip_gap=(int)(s->every-s->hold); }   /* A: the next page / the answer */
+                else skip_btn=0;
+            } else if(s->type==ST_REACT){                      /* answer the reaction command the menu offers (Y) until COND */
+                int pressed_last=skip_btn!=0; KhReaction rc; int usable=reaction_fn(g,&rc)>0, mine=rc.offered; char tn[40]="";
+                if(rc.offered) react_name_fn(g,&rc,tn,sizeof tn);
+                if(mine && s->react_id>=0 && rc.cmd!=s->react_id) mine=0;
+                if(mine && s->to_object && strcmp(tn,s->obj_name)) mine=0;                    /* another object's command: not answered */
+                int off=usable && mine;
+                /* (review of task 31) the press decided at the last tick came in the game frame that just ended, and the game's reaction
+                 * handler 0x408520 picked its entry again at that frame's start, before 0x3b2340 tested the button: the entry now is the
+                 * one the press met (0x3b22d0, the answer, does not write it).  When that is an answerable command the step does not
+                 * answer (another command, another object's), the press may have answered it: a named fatal, never a silent wrong answer. */
+                if(react_landing){ react_landing=0;
+                    if(usable && !mine && (s->react_id>=0 || s->to_object)){ char what[400], want[80];
+                        if(s->react_id>=0 && s->to_object) snprintf(want,sizeof want,"command %d on %s",s->react_id,s->obj_name);
+                        else if(s->react_id>=0) snprintf(want,sizeof want,"command %d",s->react_id); else snprintf(want,sizeof want,"a command on %s",s->obj_name);
+                        snprintf(what,sizeof what,"the reaction button pressed for game frame %llu met another reaction command than the step answers: in that frame the game's entry was command %d on %s, "
+                                 "answerable; the step answers only %s (what it saw when it pressed)",(unsigned long long)(n-1),rc.cmd,tn[0]?tn:"an object without a model name",want);
+                        route_fatal_state(g,n,"route-react-other-command",s,what); } }
+                react_seen=rc.offered?rc.cmd:-1; react_why=rc.offered&&!usable?(rc.closed?rc.closed:"refused"):NULL;
+                if(off) react_open++; else if(mine) react_shut++;                            /* an offer of what the step answers, answerable or not */
+                if(cond_true(g,&s->c,n)){ skip_btn=0; step_met(s,n,pressed_last?n:n-1); }
+                else if(skip_hold>0) skip_hold--;
+                else if(skip_gap>0){ skip_btn=0; skip_gap--; }
+                else if(off){ skip_btn=REACT_BUTTON; react_presses++; react_landing=1; skip_hold=(int)s->hold-1; skip_gap=(int)(s->every-s->hold); }
+                else skip_btn=0;
+            } else if(s->type==ST_SKIP){                       /* skip events through the pause screen until COND */
+                int pressed_last=skip_btn!=0;
+                if(cond_true(g,&s->c,n)){ skip_btn=0; step_met(s,n,pressed_last?n:n-1); }
+                else if(skip_hold>0) skip_hold--;                                  /* the current press goes on */
+                else if(skip_gap>0){ skip_btn=0; skip_gap--; }                       /* released frames before the next press */
+                else { KhPauseMenu pm; Cond msg={KR_MESSAGE,-1,0};
+                    if(!pause_fn(g,&pm) && cond_true(g,&msg,n)){        /* task 31: a message window waits (START does nothing then): a page is answered with A, a choice is the route's to answer */
+                        if(cursor_fn(g,KR_MESSAGE_CHOICE)>=0) route_fatal_state(g,n,"route-skip-choice",s,"a message window asks for a choice: @skip answers pages only; answer it with `@select message-choice N` and a press of A");
+                        skip_btn=0x1000; skip_pages++; skip_gap=20; }
+                    else if(pause_fn(g,&pm)){ int want=-1; for(int i=0;i<pm.rows;i++) if(pm.id[i]==SKIP_ROW) want=i;
+                        if(want<0){ char what[300]; size_t o=(size_t)snprintf(what,sizeof what,"the pause screen is up without a row to skip an event (id %d); its rows:",SKIP_ROW);
+                            for(int i=0;i<pm.rows && o<sizeof what-8;i++) o+=(size_t)snprintf(what+o,sizeof what-o," %u",(unsigned)pm.id[i]);
+                            route_fatal_state(g,n,"route-skip-no-skip-row",s,what); }
+                        if(pm.cursor==want){ skip_btn=0x1000; skip_skips++; skip_gap=s->every; }          /* A on "skip" */
+                        else { skip_btn=pm.cursor>=0&&pm.cursor<want?0x2:0x1; skip_moves++; skip_gap=4; }   /* DPAD_DOWN / DPAD_UP one row */
+                    } else { skip_btn=0x10; skip_starts++; skip_gap=s->every; }                      /* START: open the pause screen */
+                    skip_hold=(int)s->hold-1; }
+            } else if(s->type==ST_FIGHT){                      /* walk to the nearest enemy, attack it within the radius, until COND */
+                int pressed_last=goto_lx||goto_ly||fight_a, was_a=fight_a; float x,y,z,h,cy;
+                goto_lx=goto_ly=0; fight_a=0;
+                Cond fmsg={KR_MESSAGE,-1,0};
+                if(cond_true(g,&s->c,n)) step_met(s,n,pressed_last?n:n-1);
+                else if(cond_true(g,&fmsg,n)){                  /* task 31: a message window waits in the fight (a tutorial page: run-Q31/x31 stood before one with no enemy left): A on the attack cadence; a choice is the route's to answer */
+                    if(cursor_fn(g,KR_MESSAGE_CHOICE)>=0) route_fatal_state(g,n,"route-fight-choice",s,"a message window asks for a choice during the fight: answer it with `@select message-choice N` and a press of A");
+                    goto_best=1e30f; goto_best_at=n;
+                    if((n-step_t0)%s->every<s->hold){ fight_a=1; if(!was_a) fight_pages++; } }
+                else if(pos_fn(g,&x,&y,&z,&h)){
+                    float ex=0,ez=0,ed=0; int ne=s->to_object ? object_fn(g,s->obj_name,x,z,&ex,&ez,&ed) : enemy_fn(g,x,z,&ex,&ez,&ed); goto_seen=1; goto_x=x; goto_z=z; fight_enemies=ne;
+                    if(ne<=0){ goto_best=1e30f; goto_best_at=n; }                 /* nothing to fight: stand still, no A (it would talk to whoever stands near) */
+                    else { float d=hypotf(x-ex,z-ez); goto_tx=ex; goto_tz=ez; goto_d=d;
+                        if(d<=s->radius){ goto_best=1e30f; goto_best_at=n;           /* in reach: attack, as @press A every P hold H */
+                            if((n-step_t0)%s->every<s->hold){ fight_a=1; if(!was_a) fight_presses++; } }
+                        else { if(d+GOTO_PROGRESS<=goto_best || d>goto_best+FIGHT_SETBACK){ goto_best=d; goto_best_at=n; }   /* knocked back, or the enemy moved off: a new approach */
+                            if((goto_have_cam=yaw_fn(g,&cy))){ goto_cam=cy; kh_route_goto_stick(x,z,ex,ez,cy,d<2.0f*s->radius?0.6f:1.0f,&goto_lx,&goto_ly); } } }
+                } else { goto_best=1e30f; goto_best_at=n; }                       /* no field player (a map change, a menu): wait, the time-out still runs */
+                if(step_phase==1 && n-goto_best_at>=s->stall){
+                    char what[400]; snprintf(what,sizeof what,"no progress toward the nearest enemy (%.0f, %.0f) for %llu game frames: the player is at (%.0f, %.0f), %.0f away; the closest was %.0f at game frame %llu; %d enemies; camera yaw %s%.3f",
+                                             goto_tx,goto_tz,(unsigned long long)s->stall,goto_x,goto_z,goto_d,goto_best,(unsigned long long)goto_best_at,fight_enemies,goto_have_cam?"":"(unreadable) ",goto_cam);
+                    route_fatal_state(g,n,"route-goto-stalled",s,what);
+                }
+            } else if(s->type==ST_WARP||s->type==ST_WARPLIST){   /* task 33: the debug warp, one place after the other (runtime/warp.c) */
+                if(!warp_watching){ KhWarpTarget t=s->warp[s->warp_i]; if(s->type==ST_WARP) t.line=s->line; kh_warp_begin(g,++warp_seq,&t,n); warp_watching=1; }
+                char what[600]; int r=kh_warp_tick(g,n,s->settle,s->timeout,what,sizeof what);
+                if(r>0){ warp_watching=0; if(++s->warp_i>=s->nwarp) step_met(s,n,n-1); }
+                else if(r<0){
+                    warp_watching=0;
+                    if(s->type==ST_WARP) route_fatal_state(g,n,"route-warp-failed",s,what);
+                    fprintf(stderr,"kh: warp: list stopped at entry %zu of %zu (list line %u `%s`): %s; the %zu entries after it are not warped in this run\n",
+                            s->warp_i+1,s->nwarp,s->warp[s->warp_i].line,s->warp[s->warp_i].text,what,s->nwarp-s->warp_i-1);
+                    extern void kh_exit_process(int); kh_exit_process(WARP_LIST_STOPPED_EXIT);       /* prints the route report (debug warps) */
+                }
+            } else {                                           /* ST_SELECT: move the cursor one row at a time until it is on the row */
+                int pressing=sel_from>=0 && (long long)n-1<sel_until;
+                int v=cursor_fn(g,s->c.kind), want=target_fn(g,s->c.kind,s->c.arg);
+                if(!pressing){
+                    if(v>=0 && v==want) step_met(s,n,n-1);
+                    else if(v>=0 && want>=0 && (sel_from<0 || ((long long)n>=sel_until+2 && (v!=sel_v0 || (long long)n>=sel_until+20)))){
+                        sel_from=(long long)n; sel_until=(long long)n+(long long)s->hold; sel_dir=v<want?1:0; sel_v0=v;   /* bit 1 = DPAD_DOWN, bit 0 = DPAD_UP */
+                    }
+                }
+            }
+            if(step_phase==1){
+                if(s->type!=ST_WARP && s->type!=ST_WARPLIST && n-s->started>=s->timeout){      /* @warp: a time-out per place, kept by runtime/warp.c */
+                    char what[800];
+                    if(s->type==ST_SELECT && s->c.kind==KR_PAUSE_ID) snprintf(what,sizeof what,"the pause screen's cursor did not reach the row with id %d within %llu game frames; "
+                                                     "that row is %d (-1 = no such row or the screen is not up), the cursor is on row %d",s->c.arg,(unsigned long long)s->timeout,target_fn(g,s->c.kind,s->c.arg),cursor_fn(g,s->c.kind));
+                    else if(s->type==ST_SELECT && s->c.kind==KR_COMMAND_ID) snprintf(what,sizeof what,"the command menu's cursor did not reach a row of command %d within %llu game frames; "
+                                                     "that row is %d (-1 = the top list has no such row), the cursor is on row %d (-1 = not up)",s->c.arg,(unsigned long long)s->timeout,target_fn(g,s->c.kind,s->c.arg),cursor_fn(g,s->c.kind));
+                    else if(s->type==ST_SELECT) snprintf(what,sizeof what,"the cursor (%s) did not reach row %d within %llu game frames; it is on row %d (-1 = not up)",
+                                                     kh_route_cond_info[s->c.kind].name,s->c.arg,(unsigned long long)s->timeout,cursor_fn(g,s->c.kind));
+                    else if(s->type==ST_GOTO && s->to_object) snprintf(what,sizeof what,"the player did not get within %.0f of the object %s %s(%.0f, %.0f) within %llu game frames%s; %s at (%.0f, %.0f), %.0f away",
+                                                     s->radius,s->obj_name,goto_noobj?"(not in the object list now; last seen at) ":"",goto_tx,goto_tz,(unsigned long long)s->timeout,s->has_until?" and `until` did not hold":"",goto_seen?"last seen":"never seen",goto_x,goto_z,goto_d);
+                    else if(s->type==ST_REACT) snprintf(what,sizeof what,"what the reaction command leads to (%s%s) did not come within %llu game frames; the reaction button was pressed %llu times; the command menu offers %s now (command %d)%s%s%s; "
+                                                     "game frames with an offer of what the step answers: %llu answerable, %llu seen but not answerable%s",
+                                                     s->c.neg?"NOT: ":"",kh_route_cond_info[s->c.kind].what,(unsigned long long)s->timeout,(unsigned long long)react_presses,react_seen>=0?"a reaction command":"no reaction command",react_seen,
+                                                     react_why?", which cannot be answered now: ":"",react_why?react_why:"",
+                                                     s->react_id>=0||s->to_object?"; the step answers only the command / the object it names":"",(unsigned long long)react_open,(unsigned long long)react_shut,
+                                                     react_shut&&!react_open?" (an offer was there, never answerable: see the reason)":"");
+                    else if(s->type==ST_GOTO) snprintf(what,sizeof what,"the player did not get within %.0f of %s(%.0f, %.0f) within %llu game frames%s; %s at (%.0f, %.0f), %.0f away",
+                                                     s->radius,s->to_enemy?"the nearest enemy ":"",s->to_enemy?goto_tx:s->gx,s->to_enemy?goto_tz:s->gz,(unsigned long long)s->timeout,s->has_until?" and `until` did not hold":"",goto_seen?"last seen":"never seen",goto_x,goto_z,goto_d);
+                    else if(s->type==ST_TALK) snprintf(what,sizeof what,"the end of the dialogue (%s%s for %llu game frames in a row) did not come within %llu game frames; A pressed %llu times; a message %s now",
+                                                     s->c.neg?"NOT: ":"",kh_route_cond_info[s->c.kind].what,(unsigned long long)s->stable,(unsigned long long)s->timeout,(unsigned long long)talk_presses,talk_msg?"waits":"does not wait");
+                    else if(s->type==ST_SKIP) snprintf(what,sizeof what,"the end of the events (%s%s) did not come within %llu game frames; START pressed %llu times, \"skip\" chosen %llu times, cursor moved %llu times, %llu message pages answered",
+                                                     s->c.neg?"NOT: ":"",kh_route_cond_info[s->c.kind].what,(unsigned long long)s->timeout,(unsigned long long)skip_starts,(unsigned long long)skip_skips,(unsigned long long)skip_moves,(unsigned long long)skip_pages);
+                    else if(s->type==ST_FIGHT) snprintf(what,sizeof what,"the fight's end (%s%s) did not come within %llu game frames; %d enemies at the last look%s, %llu attacks pressed; the player %s at (%.0f, %.0f)%s",
+                                                     s->c.neg?"NOT: ":"",kh_route_cond_info[s->c.kind].what,(unsigned long long)s->timeout,fight_enemies,fight_enemies>0?"":" (none to walk to)",(unsigned long long)fight_presses,goto_seen?"last seen":"never seen",goto_x,goto_z,
+                                                     fight_pages?"; message pages were answered during it":"");
+                    else snprintf(what,sizeof what,"%s%s never came within %llu game frames%s",s->c.neg?"NOT: ":"",kh_route_cond_info[s->c.kind].what,(unsigned long long)s->timeout,
+                                  cond_val(g,&s->c,n)<0?" (its reader cannot read the state now: neither it nor its negation holds)":"");
+                    route_fatal_state(g,n,"route-wait-timeout",s,what);
+                }
+                break;
+            }
+        }
+        /* step_phase == 2: the relative presses; done once the frame after the last one (released) has ended.  Without relative lines:
+         * at once, or (route_pad = the pad of the frame that just ended) after one released frame, which phase 2 publishes */
+        if(s->nrel ? n-1>=step_anchor+s->maxb+1 : !(route_pad.buttons||route_pad.lt||route_pad.rt)){ cur_step++; step_phase=0; continue; }
+        break;
+    }
+    ScriptPad pad={0};
+    if(!route_done && cur_step<nsteps){
+        Step *s=&steps[cur_step];
+        if(step_phase==2){ for(size_t i=0;i<s->nrel;i++) if(n>=step_anchor+s->rel[i].a && n<=step_anchor+s->rel[i].b) pad=s->rel[i].pad; }
+        else if(step_phase==1 && s->type==ST_PRESS){ pad=s->held;                                   /* the held buttons stay down between the presses */
+            if(n>=step_t0 && (n-step_t0)%s->every<s->hold){ pad=s->pad; pad.buttons|=s->held.buttons; if(s->held.lt) pad.lt=s->held.lt; if(s->held.rt) pad.rt=s->held.rt; } }
+        else if(step_phase==1 && s->type==ST_SELECT && sel_from>=0 && (long long)n>=sel_from && (long long)n<sel_until) pad.buttons=sel_dir?0x2:0x1;
+        else if(step_phase==1 && s->type==ST_GOTO){
+            if((goto_lx || goto_ly) && (n-step_t0)%s->every<s->hold) pad=s->pad;
+            pad.lx=goto_lx; pad.ly=goto_ly;
+        }
+        else if(step_phase==1 && s->type==ST_FIGHT){ pad.lx=goto_lx; pad.ly=goto_ly; if(fight_a) pad.buttons=0x1000; }      /* A (bit 12) */
+        else if(step_phase==1 && (s->type==ST_SKIP||s->type==ST_TALK||s->type==ST_REACT)) pad.buttons=skip_btn;
+    }
+    pthread_mutex_lock(&input_lock); route_pad=pad; pthread_mutex_unlock(&input_lock);
+}
+static void route_report(FILE *f){
+    size_t done=0; for(size_t i=0;i<nsteps;i++) if(steps[i].met) done++;
+    fprintf(f,"kh: route report: %zu of %zu steps done%s; difficulty %d%s; met at game frame:",done,nsteps,route_done?"":" -- ROUTE INCOMPLETE",route_difficulty,route_difficulty_from);
+    int warps=0; for(size_t i=0;i<nsteps;i++) if(steps[i].type==ST_WARP||steps[i].type==ST_WARPLIST) warps=1;
+    for(size_t i=0;i<nsteps;i++) if(steps[i].met) fprintf(f," L%u:%s=%llu",steps[i].line,steps[i].type==ST_SELECT?"select":steps[i].type==ST_GOTO?"goto":steps[i].type==ST_FIGHT?"fight":steps[i].type==ST_SKIP?"skip":steps[i].type==ST_TALK?"talk":steps[i].type==ST_REACT?"react":
+                                                         steps[i].type==ST_WARP?"warp":steps[i].type==ST_WARPLIST?"warp-list":kh_route_cond_info[steps[i].c.kind].name,(unsigned long long)steps[i].met);
+    if(!route_done && cur_step<nsteps) fprintf(f,"; waiting at line %u `%s` since game frame %llu",steps[cur_step].line,steps[cur_step].text,(unsigned long long)steps[cur_step].started);
+    if(warps){ u64 rq=0,fd=0,jo=0,fl=0; kh_warp_counts(&rq,&fd,&jo,&fl);
+        fprintf(f,"; debug warps %llu (field reached %llu, jumped on by the room's own program %llu, failed %llu; a TEST TOOL: a result after a warp says this room loads from this state, "
+                  "not that the game reaches it)",(unsigned long long)rq,(unsigned long long)fd,(unsigned long long)jo,(unsigned long long)fl); }
+    fputc('\n',f);
+}
+void kh_input_report(FILE *f){
+    if(!scripted) return;
+    fprintf(f,"kh: input report: presents=%llu game-frames=%llu last-script-frame=%llu clock=%s hold=%s\n",(unsigned long long)atomic_load(&gfx_presents),(unsigned long long)atomic_load(&game_frames),
+            (unsigned long long)atomic_load(&last_script_frame),nsteps?"game-frames (route)":clock_game?"game-frames":"presents",hold_frame<0?"none":atomic_load(&hold_released)?"released":"NEVER RELEASED (the awaited state was not reached)");
+    if(nsteps) route_report(f);
+}
+int kh_input_hold_pending(void){ return scripted && hold_frame>=0 && !atomic_load(&hold_released); }
+/* Task 31 (the 2026-11-17 review): an input script that was not played to its end is no success.  Why it was not ("" = it was, or
+ * there is no script): a route with steps left, a hold that was never released, or a frame-numbered script whose clock never reached
+ * the last frame of its ranges. */
+static int script_unfinished(char *why,size_t cap){
+    if(cap) why[0]=0;
+    if(!scripted) return 0;
+    if(nsteps){
+        if(route_done) return 0;
+        size_t done=0; for(size_t i=0;i<nsteps;i++) if(steps[i].met) done++;
+        if(cur_step<nsteps) snprintf(why,cap,"the route %s is not done: %zu of %zu steps met, waiting at line %u `%s` since game frame %llu",route_path,done,nsteps,steps[cur_step].line,steps[cur_step].text,(unsigned long long)steps[cur_step].started);
+        else snprintf(why,cap,"the route %s is not done: %zu of %zu steps met (its end was not reached by a game frame)",route_path,done,nsteps);
+        return 1; }
+    if(hold_frame>=0 && !atomic_load(&hold_released)){
+        snprintf(why,cap,"%s line %u `@hold %lld until initial-state %d` was never released: the Initial Settings screen never reached state %d, no script frame from %lld on was played",
+                 route_path,hold_line,hold_frame,hold_state,hold_state,hold_frame);
+        return 1; }
+    u64 last=0; for(size_t i=0;i<nranges;i++) if(ranges[i].end>last) last=ranges[i].end;
+    u64 at=atomic_load(&last_script_frame);
+    if(nranges && at<last){ snprintf(why,cap,"%s: the script's last frame %llu was not reached: its clock stopped at script frame %llu",route_path,(unsigned long long)last,(unsigned long long)at); return 1; }
+    return 0;
+}
+/* the run's exit status (runtime/loader.c kh_exit_process): 0 becomes 3, the status of a named fatal, when the script is unfinished */
+int kh_input_exit_status(int code,FILE *f){
+    char why[900]; if(code!=0 || !script_unfinished(why,sizeof why)) return code;
+    fprintf(f,"kh: FATAL: input-script-unfinished: %s; the run ends with status 3 instead of 0\n",why); return 3;
+}
+static int parse_buttons(char *w,ScriptPad *pad){
+    if(!strcmp(w,"-")) return 1;
+    size_t len=strlen(w); if(!len || w[0]=='+'||w[len-1]=='+'||strstr(w,"++")) return 0;
+    char *bs; for(char *b=strtok_r(w,"+",&bs);b;b=strtok_r(NULL,"+",&bs)){
+        int bit; for(bit=0;bit<18;bit++) if(button_names[bit]&&!strcmp(b,button_names[bit])) break;
+        if(bit==18) return 0;
+        if(bit==16) pad->lt=255; else if(bit==17) pad->rt=255; else pad->buttons|=1u<<bit;
+    }
+    return 1;
+}
+/* `[not] NAME [ARG]` from words[*i]; ARG may be `difficulty`.  0 + a reason on error */
+static int parse_cond(char **words,int n,int *i,Cond *c,const char **why){
+    c->neg=0; c->arg=-1;
+    if(*i<n && !strcmp(words[*i],"not")){ c->neg=1; (*i)++; }
+    if(*i>=n){ *why="a condition is missing"; return 0; }
+    c->kind=kh_route_cond_lookup(words[*i]);
+    if(c->kind<0){ static char known[1500]; size_t o=(size_t)snprintf(known,sizeof known,"unknown condition (known:");
+        for(int k=0;k<KR_NCOND && o<sizeof known;k++) o+=(size_t)snprintf(known+o,sizeof known-o," %s",kh_route_cond_info[k].name);
+        if(o<sizeof known) snprintf(known+o,sizeof known-o,")"); *why=known; return 0; }
+    (*i)++;
+    const KhRouteCondInfo *ci=&kh_route_cond_info[c->kind];
+    if(ci->has_arg==2){                                     /* task 31: a name (an object's model name) */
+        if(*i>=n){ *why="this condition takes an object's model name"; return 0; }
+        c->arg=kh_route_name_intern(words[*i]);
+        if(c->arg<0){ *why="the condition's name is too long (39 characters at most) or the route names more than 32 different objects"; return 0; }
+        (*i)++;
+    } else if(ci->has_arg){
+        long long v;
+        if(*i>=n){ *why="this condition takes a number"; return 0; }
+        if(!strcmp(words[*i],"difficulty") && ci->hi>=3 && ci->lo==0) c->arg=ARG_DIFFICULTY;
+        else if(number(words[*i],ci->lo,ci->hi,&v)) c->arg=(int)v;
+        else if(words[*i][0]=='0' && words[*i][1]=='x' && words[*i][2]){ char *e; errno=0; v=strtoll(words[*i]+2,&e,16);       /* task 30: 0x1301 (program ids are hex in the area data) */
+            if(errno || *e || v<ci->lo || v>ci->hi){ *why="the condition's number is out of range"; return 0; } c->arg=(int)v; }
+        else { *why="the condition's number is out of range"; return 0; }
+        (*i)++;
+    }
+    return 1;
+}
+static void route_free(void){ for(size_t i=0;i<nsteps;i++){ free(steps[i].rel); free(steps[i].warp); } free(steps); steps=NULL; nsteps=0; }
+void kh_input_load(KCtx *g,const char *path){
+    free(ranges); ranges=NULL; nranges=0; scripted=path!=NULL; packet=0; memset(&last_pad,0,sizeof last_pad);
+    hold_frame=-1; hold_state=-1; atomic_store(&hold_shift,0); atomic_store(&hold_released,0); clock_game=0;
+    route_free(); cur_step=0; step_phase=0; route_done=0; warp_watching=0; warp_seq=0; kh_warp_reset_counts(); memset(&route_pad,0,sizeof route_pad); route_difficulty=-1; route_difficulty_from=""; sel_from=sel_until=-1;
+    memset(&step_base,0,sizeof step_base); hold_timeout=HOLD_TIMEOUT_DEFAULT; hold_line=0;
+    if(!path) return;
+    snprintf(route_path,sizeof route_path,"%s",path);
+    FILE *f=fopen(path,"r"); if(!f) kh_fatal(g,"scripted XInput: cannot open %s",path);
+    char line[1024], text[1024]; unsigned lineno=0, first_frame_line=0; u64 timeout_default=3600; int uses_difficulty=0;
+    const char *why="";
+    while(fgets(line,sizeof line,f)){
+        lineno++; why="";
+        if(strlen(line)==sizeof line-1 && line[sizeof line-2]!='\n') goto invalid;
+        char *comment=strchr(line,'#'); if(comment) *comment=0;
+        snprintf(text,sizeof text,"%s",line); { char *e=text+strlen(text); while(e>text && (e[-1]=='\n'||e[-1]=='\r'||e[-1]==' '||e[-1]=='\t')) *--e=0; }
+        char *t0=text; while(*t0==' '||*t0=='\t') t0++;
+        char *words[20],*save; int n=0;
+        for(char *w=strtok_r(line," \t\r\n",&save);w;w=strtok_r(NULL," \t\r\n",&save)){
+            if(n==20) goto invalid; words[n++]=w;
+        }
+        if(!n) continue;
+        int only=-1;                                        /* task 31: `@if-difficulty N STEP`: the step exists only in a run of that difficulty */
+        if(!strcmp(words[0],"@if-difficulty")){ long long v;
+            if(n<3 || !number(words[1],0,3,&v) || words[2][0]!='@' || !strcmp(words[2],"@if-difficulty") || !strcmp(words[2],"@difficulty") || !strcmp(words[2],"@timeout") || !strcmp(words[2],"@hold") || !strcmp(words[2],"@clock")){
+                why="@if-difficulty N STEP: N is 0..3 and STEP a route step (@wait, @expect, @press, ...)"; goto invalid; }
+            only=(int)v; for(int k=2;k<n;k++) words[k-2]=words[k]; n-=2;
+            t0=strstr(t0,words[0]) ? strstr(t0,"@")+1 : t0; { char *q=strchr(t0,'@'); if(q) t0=q; } }
+        if(!strcmp(words[0],"@hold")){
+            long long hf,hs;
+            long long ht=HOLD_TIMEOUT_DEFAULT;
+            if((n!=5&&n!=7)||strcmp(words[2],"until")||strcmp(words[3],"initial-state")||!number(words[1],1,LLONG_MAX/4,&hf)||!number(words[4],0,63,&hs)||hold_frame>=0) goto invalid;
+            if(n==7 && (strcmp(words[5],"timeout")||!number(words[6],1,100000000,&ht))){ why="@hold FRAME until initial-state N [timeout T]: T is a number of presents (1..100000000)"; goto invalid; }
+            hold_frame=hf; hold_state=(int)hs; hold_timeout=ht; hold_line=lineno; if(!first_frame_line) first_frame_line=lineno; continue;
+        }
+        if(!strcmp(words[0],"@clock")){ if(n!=2||strcmp(words[1],"game-frames")||clock_game) goto invalid; clock_game=1; if(!first_frame_line) first_frame_line=lineno; continue; }
+        if(!strcmp(words[0],"@timeout")){ long long v; if(n!=2||!number(words[1],1,100000000,&v)){ why="@timeout takes a number of game frames"; goto invalid; } timeout_default=(u64)v; continue; }
+        if(!strcmp(words[0],"@difficulty")){ long long v; if(n!=2||!number(words[1],0,3,&v)||route_difficulty>=0){ why="@difficulty takes 0..3, once"; goto invalid; } route_difficulty=(int)v; route_difficulty_from=" (@difficulty)"; continue; }
+        if(!strcmp(words[0],"@wait")||!strcmp(words[0],"@expect")||!strcmp(words[0],"@press")||!strcmp(words[0],"@select")||!strcmp(words[0],"@goto")||!strcmp(words[0],"@fight")||!strcmp(words[0],"@skip")||!strcmp(words[0],"@talk")||!strcmp(words[0],"@react")||!strcmp(words[0],"@warp")||!strcmp(words[0],"@slot")||!strcmp(words[0],"@save-menu")){
+            Step st; memset(&st,0,sizeof st); st.line=lineno; st.timeout=timeout_default; st.every=8; st.hold=2; st.radius=100.0f; st.stall=240; st.c.kind=-1; st.react_id=-1; st.only=only;
+            snprintf(st.text,sizeof st.text,"%s",t0);
+            int i=1;
+            if(!strcmp(words[0],"@save-menu")){
+                if(n!=1){ why="@save-menu takes no arguments"; goto invalid; }
+                st.type=ST_WAIT; st.c=(Cond){KR_FIELD,0,0}; st.open_save_menu=1;
+            }else if(!strcmp(words[0],"@slot")){
+                long long slot;
+                if(n!=3 || (strcmp(words[1],"save") && strcmp(words[1],"load")) || !number(words[2],1,3,&slot)){
+                    why="@slot save|load 1..3"; goto invalid;
+                }
+                st.type=ST_WAIT; st.c=(Cond){KR_FRAMES,1,0}; i=n;
+                st.slot_command=!strcmp(words[1],"save")?(int)slot:-(int)slot;
+            }else if(!strcmp(words[0],"@wait")||!strcmp(words[0],"@expect")){
+                st.type=words[0][1]=='w'?ST_WAIT:ST_EXPECT;
+                if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid;
+            } else if(!strcmp(words[0],"@press")){
+                st.type=ST_PRESS;
+                if(n<4 || !parse_buttons(words[1],&st.pad) || !st.pad.buttons&&!st.pad.lt&&!st.pad.rt){ why="@press BUTTONS [lx ly] until COND: bad buttons"; goto invalid; }
+                i=2; long long x,y;
+                if(i+1<n && number(words[i],-32768,32767,&x) && number(words[i+1],-32768,32767,&y)){ st.pad.lx=(s16)x; st.pad.ly=(s16)y; i+=2; }
+                if(i+1<n && !strcmp(words[i],"held")){               /* task 31: buttons kept down for the whole step (a modifier: R2 + square) */
+                    if(!parse_buttons(words[i+1],&st.held) || !st.held.buttons&&!st.held.lt&&!st.held.rt){ why="@press BUTTONS held BUTTONS until COND: bad held buttons"; goto invalid; }
+                    if(st.held.buttons&st.pad.buttons || st.held.lt&&st.pad.lt || st.held.rt&&st.pad.rt){ why="@press BUTTONS held BUTTONS: a button cannot be both pressed and held"; goto invalid; }
+                    i+=2; }
+                if(i>=n||strcmp(words[i],"until")){ why="@press BUTTONS [lx ly] [held BUTTONS] until COND"; goto invalid; }
+                i++; if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid;
+            } else if(!strcmp(words[0],"@goto")){                 /* @goto X Z [radius R] [until COND] [stall N] [timeout N] */
+                st.type=ST_GOTO; double v; char *e;
+                if(n>=2 && !strcmp(words[1],"enemy")){ st.to_enemy=1; i=2; }
+                else if(n>=2 && !strcmp(words[1],"object")){                           /* task 31: @goto object NAME */
+                    if(n<3 || strlen(words[2])>=sizeof st.obj_name || !strcmp(words[2],"radius") || !strcmp(words[2],"until") || !strcmp(words[2],"stall") || !strcmp(words[2],"timeout")){
+                        why="@goto object NAME: NAME is an object's model name (at most 39 characters), e.g. N_EX760_TT_SHOP_ACCE"; goto invalid; }
+                    st.to_object=1; snprintf(st.obj_name,sizeof st.obj_name,"%s",words[2]); i=3; }
+                else {
+                    if(n<3){ why="@goto X Z|enemy [radius R] [until COND] [stall N] [timeout N]"; goto invalid; }
+                    for(int k=1;k<=2;k++){ errno=0; v=strtod(words[k],&e); if(errno||e==words[k]||*e||!isfinite(v)||v<-1e6||v>1e6){ why="@goto X Z: X and Z are map coordinates (numbers)"; goto invalid; } if(k==1) st.gx=(float)v; else st.gz=(float)v; }
+                    i=3;
+                }
+                while(i<n){
+                    if(!strcmp(words[i],"until")){ if(st.has_until){ why="@goto: one `until` only"; goto invalid; } i++; if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid; st.has_until=1; continue; }
+                    if(!strcmp(words[i],"press")){
+                        long long period,hold;
+                        if(st.pad.buttons || st.pad.lt || st.pad.rt || i+5>=n || !parse_buttons(words[i+1],&st.pad) ||
+                           !(st.pad.buttons || st.pad.lt || st.pad.rt) || strcmp(words[i+2],"every") ||
+                           !number(words[i+3],2,100000000,&period) || strcmp(words[i+4],"hold") ||
+                           !number(words[i+5],1,period-1,&hold)){ why="@goto: expected press BUTTONS every P hold H with 0 < H < P, once"; goto invalid; }
+                        st.every=(u64)period; st.hold=(u64)hold; i+=6; continue;
+                    }
+                    long long w; if(i+1>=n || !number(words[i+1],1,100000000,&w)){ why="@goto: radius, stall and timeout take a number"; goto invalid; }
+                    if(!strcmp(words[i],"radius")) st.radius=(float)w; else if(!strcmp(words[i],"stall")) st.stall=(u64)w; else if(!strcmp(words[i],"timeout")) st.timeout=(u64)w;
+                    else { why="unknown option for @goto (radius, until, stall, timeout)"; goto invalid; }
+                    i+=2;
+                }
+            } else if(!strcmp(words[0],"@warp")){                 /* task 33: the debug warp, a TEST TOOL (runtime/warp.c; input/README.md) */
+                st.settle=KH_WARP_SETTLE_DEFAULT;
+                if(n>=2 && !strcmp(words[1],"list")){             /* @warp list FILE [settle S] [timeout T] */
+                    st.type=ST_WARPLIST;
+                    if(n<3){ why="@warp list FILE [settle S] [timeout T]"; goto invalid; }
+                    char lp[1024]; const char *slash=strrchr(path,'/');
+                    if(words[2][0]=='/' || !slash) snprintf(lp,sizeof lp,"%s",words[2]);     /* relative: next to the route file */
+                    else snprintf(lp,sizeof lp,"%.*s/%s",(int)(slash-path),path,words[2]);
+                    i=3;
+                    while(i<n){ long long w; if(i+1>=n || !number(words[i+1],1,100000000,&w)){ why="@warp list: settle and timeout take a number of game frames"; goto invalid; }
+                        if(!strcmp(words[i],"settle")) st.settle=(u64)w; else if(!strcmp(words[i],"timeout")) st.timeout=(u64)w;
+                        else { why="unknown option for @warp list (settle, timeout)"; goto invalid; }
+                        i+=2; }
+                    static char lwhy[700];
+                    if(!kh_warp_list_load(lp,&st.warp,&st.nwarp,lwhy,sizeof lwhy)){ why=lwhy; goto invalid; }
+                } else {                                          /* @warp WORLD ROOM [door N] [map N] [btl N] [evt N] [settle S] [timeout T] */
+                    st.type=ST_WARP; KhWarpTarget t;
+                    if(!kh_warp_parse(words,n,&i,&t,1,&st.settle,&st.timeout,&why)) goto invalid;
+                    t.line=lineno; snprintf(t.text,sizeof t.text,"%s",t0);
+                    st.warp=malloc(sizeof t); if(!st.warp) kh_fatal(g,"scripted XInput: allocation failed"); st.warp[0]=t; st.nwarp=1;
+                }
+            } else if(!strcmp(words[0],"@talk")){                 /* @talk until COND [every P] [hold H] [stable S] [timeout N] (task 30) */
+                st.type=ST_TALK; st.every=20; st.hold=2; st.stable=30;
+                if(n<3 || strcmp(words[1],"until")){ why="@talk until COND [every P] [hold H] [stable S] [timeout N]"; goto invalid; }
+                i=2; if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid; st.has_until=1;
+                while(i<n){ long long w; if(i+1>=n || !number(words[i+1],1,100000000,&w)){ why="@talk: every, hold, stable and timeout take a number"; goto invalid; }
+                    if(!strcmp(words[i],"every")) st.every=(u64)w; else if(!strcmp(words[i],"hold")) st.hold=(u64)w; else if(!strcmp(words[i],"stable")) st.stable=(u64)w; else if(!strcmp(words[i],"timeout")) st.timeout=(u64)w;
+                    else { why="unknown option for @talk (every, hold, stable, timeout)"; goto invalid; }
+                    i+=2; }
+                if(st.hold>=st.every){ why="@talk: hold must be shorter than every (a press needs a release before the next)"; goto invalid; }
+            } else if(!strcmp(words[0],"@react")){                /* @react [id N] until COND [every P] [hold H] [timeout N] (task 31) */
+                st.type=ST_REACT; st.every=20; st.hold=2; i=1;
+                if(i+1<n && !strcmp(words[i],"id")){ long long w; if(!number(words[i+1],1,65535,&w)){ char *e; errno=0; w=words[i+1][0]=='0'&&words[i+1][1]=='x'?strtoll(words[i+1]+2,&e,16):-1;
+                        if(w<1 || w>65535 || errno || *e){ why="@react id N: N is a command id (1..65535)"; goto invalid; } }
+                    st.react_id=(int)w; i+=2; }
+                if(i+1<n && !strcmp(words[i],"on")){ if(strlen(words[i+1])>=sizeof st.obj_name){ why="@react on NAME: NAME is an object's model name (at most 39 characters)"; goto invalid; }
+                    snprintf(st.obj_name,sizeof st.obj_name,"%s",words[i+1]); st.to_object=1; i+=2; }
+                if(i>=n || strcmp(words[i],"until")){ why="@react [id N] [on NAME] until COND [every P] [hold H] [timeout N]"; goto invalid; }
+                i++; if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid; st.has_until=1;
+                while(i<n){ long long w; if(i+1>=n || !number(words[i+1],1,100000000,&w)){ why="@react: every, hold and timeout take a number"; goto invalid; }
+                    if(!strcmp(words[i],"every")) st.every=(u64)w; else if(!strcmp(words[i],"hold")) st.hold=(u64)w; else if(!strcmp(words[i],"timeout")) st.timeout=(u64)w;
+                    else { why="unknown option for @react (id, until, every, hold, timeout)"; goto invalid; }
+                    i+=2; }
+                if(st.hold>=st.every){ why="@react: hold must be shorter than every (a press needs a release before the next)"; goto invalid; }
+            } else if(!strcmp(words[0],"@skip")){                 /* @skip until COND [every P] [hold H] [timeout N] (task 30) */
+                st.type=ST_SKIP; st.every=30; st.hold=2;
+                if(n<3 || strcmp(words[1],"until")){ why="@skip until COND [every P] [hold H] [timeout N]"; goto invalid; }
+                i=2; if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid; st.has_until=1;
+                while(i<n){ long long w; if(i+1>=n || !number(words[i+1],1,100000000,&w)){ why="@skip: every, hold and timeout take a number"; goto invalid; }
+                    if(!strcmp(words[i],"every")) st.every=(u64)w; else if(!strcmp(words[i],"hold")) st.hold=(u64)w; else if(!strcmp(words[i],"timeout")) st.timeout=(u64)w;
+                    else { why="unknown option for @skip (every, hold, timeout)"; goto invalid; }
+                    i+=2; }
+            } else if(!strcmp(words[0],"@fight")){                /* @fight until COND [radius R] [every P] [hold H] [stall N] [timeout N] (task 30) */
+                st.type=ST_FIGHT; st.radius=150.0f; st.every=20; st.hold=3; st.stall=600;
+                if(i<n && !strcmp(words[i],"object")){
+                    if(++i>=n || strlen(words[i])>=sizeof st.obj_name){ why="@fight object needs a model name (at most 39 characters)"; goto invalid; }
+                    st.to_object=1; snprintf(st.obj_name,sizeof st.obj_name,"%s",words[i++]);
+                }
+                while(i<n){
+                    if(!strcmp(words[i],"until")){ if(st.has_until){ why="@fight: one `until` only"; goto invalid; } i++; if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid; st.has_until=1; continue; }
+                    long long w; if(i+1>=n || !number(words[i+1],1,100000000,&w)){ why="@fight: radius, every, hold, stall and timeout take a number"; goto invalid; }
+                    if(!strcmp(words[i],"radius")) st.radius=(float)w; else if(!strcmp(words[i],"every")) st.every=(u64)w; else if(!strcmp(words[i],"hold")) st.hold=(u64)w;
+                    else if(!strcmp(words[i],"stall")) st.stall=(u64)w; else if(!strcmp(words[i],"timeout")) st.timeout=(u64)w;
+                    else { why="unknown option for @fight (until, radius, every, hold, stall, timeout)"; goto invalid; }
+                    i+=2;
+                }
+                if(!st.has_until){ why="@fight needs `until COND` (what ends the fight: e.g. until not mission, until enemies-at-most 0)"; goto invalid; }
+                if(st.hold>=st.every){ why="@fight: hold must be shorter than every (a press needs a release before the next)"; goto invalid; }
+            } else {
+                st.type=ST_SELECT; st.hold=2;
+                if(n<3){ why="@select title-choice|newgame-choice N (or command-row N, command-id N)"; goto invalid; }
+                if(!parse_cond(words,n,&i,&st.c,&why)) goto invalid;
+                if(st.c.neg || (st.c.kind!=KR_TITLE_CHOICE && st.c.kind!=KR_NEWGAME_CHOICE && st.c.kind!=KR_COMMAND_ROW && st.c.kind!=KR_COMMAND_ID && st.c.kind!=KR_PAUSE_ID && st.c.kind!=KR_MESSAGE_CHOICE)){
+                    why="@select moves title-choice or newgame-choice (or the field command menu: command-row, command-id; the pause screen: pause-id; a choice window: message-choice)"; goto invalid; }
+            }
+            while(st.type!=ST_GOTO && st.type!=ST_FIGHT && st.type!=ST_SKIP && st.type!=ST_TALK && st.type!=ST_REACT && st.type!=ST_WARP && st.type!=ST_WARPLIST && i<n){                /* options: every P, hold H (@press), timeout T (every step but @expect) */
+                long long v; if(i+1>=n || !number(words[i+1],1,100000000,&v)){ why="an option takes a number"; goto invalid; }
+                if(!strcmp(words[i],"timeout") && st.type!=ST_EXPECT) st.timeout=(u64)v;
+                else if(!strcmp(words[i],"every") && st.type==ST_PRESS) st.every=(u64)v;
+                else if(!strcmp(words[i],"hold") && st.type==ST_PRESS) st.hold=(u64)v;
+                else { why="unknown option for this directive (timeout; @press also every, hold)"; goto invalid; }
+                i+=2;
+            }
+            if(st.type==ST_PRESS && st.hold>=st.every){ why="@press: hold must be shorter than every (a press needs a release before the next)"; goto invalid; }
+            if(st.c.arg==ARG_DIFFICULTY) uses_difficulty=1;
+            Step *next=realloc(steps,(nsteps+1)*sizeof *steps); if(!next) kh_fatal(g,"scripted XInput: allocation failed");
+            steps=next; steps[nsteps++]=st; continue;
+        }
+        if(words[0][0]=='@'){ why="unknown directive"; goto invalid; }
+        if(words[0][0]=='+'){                              /* relative press of the last step */
+            long long a,b,x=0,y=0;
+            if(!nsteps){ why="a relative line (+A +B) needs a step (@wait, @press, @select, @expect, @goto, @fight, @skip, @talk, @react) before it"; goto invalid; }
+            if((n!=3 && n!=5) || words[1][0]!='+' || !number(words[0]+1,1,100000000,&a) || !number(words[1]+1,a,100000000,&b)){ why="+A +B BUTTONS [lx ly] with 1 <= A <= B"; goto invalid; }
+            if(n==5 && (!number(words[3],-32768,32767,&x)||!number(words[4],-32768,32767,&y))) goto invalid;
+            ScriptPad pad={.lx=(s16)x,.ly=(s16)y}; if(!parse_buttons(words[2],&pad)) goto invalid;
+            Step *s=&steps[nsteps-1];
+            RelRange *next=realloc(s->rel,(s->nrel+1)*sizeof *s->rel); if(!next) kh_fatal(g,"scripted XInput: allocation failed");
+            s->rel=next; s->rel[s->nrel++]=(RelRange){(u64)a,(u64)b,pad}; if((u64)b>s->maxb) s->maxb=(u64)b;
+            continue;
+        }
+        if(n!=3 && n!=5) goto invalid;
+        long long a,b,x=0,y=0;
+        if(!number(words[0],0,LLONG_MAX,&a)||!number(words[1],a,LLONG_MAX,&b)) goto invalid;
+        if(n==5 && (!number(words[3],-32768,32767,&x)||!number(words[4],-32768,32767,&y))) goto invalid;
+        ScriptPad pad={.lx=x,.ly=y};
+        if(!parse_buttons(words[2],&pad)) goto invalid;
+        InputRange *next=realloc(ranges,(nranges+1)*sizeof *ranges);
+        if(!next) kh_fatal(g,"scripted XInput: allocation failed"); ranges=next;
+        ranges[nranges++]=(InputRange){a,b,pad}; if(!first_frame_line) first_frame_line=lineno;
+        continue;
+invalid: kh_fatal(g,"scripted XInput: invalid %s line %u%s%s",path,lineno,*why?": ":"",why);
+    }
+    if(ferror(f)) kh_fatal(g,"scripted XInput: read failed %s",path);
+    fclose(f);
+    if(clock_game && hold_frame<0) kh_fatal(g,"scripted XInput: %s: @clock game-frames needs an @hold line (the point from which game frames are counted)",path);
+    if(nsteps && first_frame_line) kh_fatal(g,"scripted XInput: %s: line %u is a frame-numbered line (FROM TO, @hold or @clock) in a route of @wait / @press / @select / @expect steps; "
+                                          "a route presses relative to the state it waited for (+A +B BUTTONS): the two kinds cannot be mixed",path,first_frame_line);
+    if(nsteps){
+        const char *e=getenv("KHNMC_ROUTE_DIFFICULTY");
+        if(e&&*e){ if(e[0]<'0'||e[0]>'3'||e[1]) kh_fatal(g,"KHNMC_ROUTE_DIFFICULTY must be one of 0,1,2,3 (0 Beginner, 1 Standard, 2 Critical, 3 Less Than Nothing)"); route_difficulty=e[0]-'0'; route_difficulty_from=" (KHNMC_ROUTE_DIFFICULTY)"; }
+        { int cond=0; for(size_t i=0;i<nsteps;i++) if(steps[i].only>=0) cond=1; if(cond) uses_difficulty=1; }
+        if(uses_difficulty && route_difficulty<0) kh_fatal(g,"scripted XInput: %s uses `difficulty` in a condition but sets none: add `@difficulty N` or set KHNMC_ROUTE_DIFFICULTY",path);
+        { size_t k=0, dropped=0; for(size_t i=0;i<nsteps;i++){ if(steps[i].only>=0 && steps[i].only!=route_difficulty){ free(steps[i].rel); dropped++; continue; } steps[k++]=steps[i]; }   /* @if-difficulty */
+          nsteps=k; if(dropped) kh_warn("scripted XInput: %zu step(s) of another difficulty (@if-difficulty) left out",dropped); }
+        /* Explicit row 2 selects Friends. A difficulty selects the corresponding
+         * ordinary campaign (Critical row 0, Less Than Nothing row 1). */
+        for(size_t i=0;i<nsteps;i++) if(steps[i].c.arg==ARG_DIFFICULTY){
+            if(steps[i].c.kind==KR_NEWGAME_CHOICE){
+                if(route_difficulty<2) kh_fatal(g,"scripted XInput: %s line %u: `difficulty` in a newgame-choice is a New Game row, and the supported levels are Critical (2) and Less Than Nothing (3): run with @difficulty 2 or 3",
+                                                path,steps[i].line);
+                steps[i].c.arg=route_difficulty-2;
+            }else steps[i].c.arg=route_difficulty;
+        }
+        { const char *x=getenv("KHNMC_ROUTE_END"); route_exit_at_end=0;
+          if(x&&*x){ if(!strcmp(x,"exit")) route_exit_at_end=1; else if(strcmp(x,"idle")) kh_fatal(g,"KHNMC_ROUTE_END=%s: known values are idle (the default: after the last step the pad stays released) and exit (the run ends, exit 0)",x); } }
+        kh_warn("scripted XInput pad 0: route of %zu steps from %s (difficulty %d%s; game-frame clock; after the last step: %s)",nsteps,path,route_difficulty,route_difficulty_from,route_exit_at_end?"exit":"idle");
+    } else kh_warn("scripted XInput pad 0: %zu ranges from %s",nranges,path);
+}
+/* Successful pad samples are ordered by input_lock. A held pad costs one
+ * transition regardless of how many times the polling worker reads it. */
+static KhPadHistory history;
+static size_t history_capacity, replay_index;
+static const KhPadHistory *replay;
+/* Route durations are in game frames. A physical click uses the controller
+ * event timestamps even when both edges fall between rendered frames. */
+int kh_stick_action(u64 frame){
+    pthread_mutex_lock(&input_lock);
+    int action=CHORD_IDLE;
+    if(host_pad_on && !scripted && !replay){
+        if(host_click){ action=CHORD_CLICK; host_click=0; }
+        else if(host_chord) action=kh_stick_step(&host_chord,&host_pressed,host_pad.buttons,kh_host_ns());
+    }else if(script_chord || (last_pad.buttons&0xc0)==0xc0){
+        action=kh_stick_step(&script_chord,&script_pressed,last_pad.buttons,frame*1000000000ull/60);
+    }
+    pthread_mutex_unlock(&input_lock);
+    return action;
+}
+static void resize_history(size_t n){
+    if(n<=history_capacity) return;
+    size_t cap=n+128;
+    if(cap<n || cap>SIZE_MAX/sizeof(KhPadChange)) kh_fatal(NULL,"savestate-pad-history-size");
+    void *p=realloc(history.changes,cap*sizeof(KhPadChange));
+    if(!p) kh_fatal(NULL,"savestate-pad-history-memory");
+    history.changes=p; history_capacity=cap;
+}
+static void cut_pad_sample(ScriptPad *pad){
+    if(replay && history.polls<replay->polls){
+        if(replay_index<replay->count && replay->changes[replay_index].poll==history.polls) replay_index++;
+        if(!replay_index) kh_fatal(NULL,"savestate-pad-history-first");
+        memcpy(pad,replay->changes[replay_index-1].pad,sizeof *pad);
+    }
+    if(!history.count||memcmp(history.changes[history.count-1].pad,pad,sizeof *pad)){
+        resize_history(history.count+1);
+        KhPadChange *c=history.changes+history.count++;
+        *c=(KhPadChange){.poll=history.polls};
+        memcpy(c->pad,pad,sizeof *pad);
+    }
+    history.polls++;
+}
+void kh_pad_capture(KhPadHistory *out){
+    pthread_mutex_lock(&input_lock);
+    *out=history;
+    out->changes=history.count?malloc(history.count*sizeof *history.changes):NULL;
+    if(history.count){
+        if(!out->changes) kh_fatal(NULL,"savestate-pad-history-memory");
+        memcpy(out->changes,history.changes,history.count*sizeof *history.changes);
+    }
+    pthread_mutex_unlock(&input_lock);
+}
+void kh_pad_restore(const KhPadHistory *saved){
+    pthread_mutex_lock(&input_lock);
+    resize_history(saved->count);
+    if(saved->count) memcpy(history.changes,saved->changes,saved->count*sizeof *saved->changes);
+    history.count=saved->count; history.polls=saved->polls; replay=NULL;
+    pthread_mutex_unlock(&input_lock);
+}
+int kh_pad_bootstrap(const KhPadHistory *saved){
+    pthread_mutex_lock(&input_lock);
+    size_t n=0;
+    while(n<saved->count&&saved->changes[n].poll<history.polls) n++;
+    int ok=history.polls<=saved->polls && n==history.count &&
+        (!n || !memcmp(saved->changes,history.changes,n*sizeof *saved->changes));
+    if(ok){ replay=saved; replay_index=n; }
+    pthread_mutex_unlock(&input_lock);
+    return ok;
+}
+int kh_pad_caught_up(void){
+    pthread_mutex_lock(&input_lock);
+    int ok=replay && history.polls==replay->polls && history.count==replay->count;
+    pthread_mutex_unlock(&input_lock);
+    return ok;
+}
+void kh_pad_stop_bootstrap(void){
+    pthread_mutex_lock(&input_lock); replay=NULL; pthread_mutex_unlock(&input_lock);
+}
+u32 kh_input_state(KCtx *g,u32 slot,u64 out,u64 frame){
+    if(!pad_source()||slot) return 1167;
+    if(!out) return 87;
+    ScriptPad pad={0};
+    pthread_mutex_lock(&input_lock);
+    if(nsteps) pad=route_pad;                               /* a route: the pad route_tick computed for this game frame */
+    else if(scripted){ for(size_t i=0;i<nranges;i++) if(frame>=ranges[i].start && frame<=ranges[i].end) pad=ranges[i].pad; }
+    else {
+        pad=host_pad;
+        pad.buttons|=host_latched;
+        host_latched=0;
+        /* A controller snapshot can restore a held button without a fresh Results press. */
+        int result=kh_route_arena_result();
+        if(result) pad.buttons&=~host_synced_faces;
+        extern int kh_arena_combat_input_ready(void);
+        if(host_face_press_count && kh_arena_combat_input_ready()){
+            /* Preserve separate taps in order and use the modifiers from each press. */
+            ScriptPad host_face_press=host_face_presses[0];
+            pad.buttons=(pad.buttons&~(ARENA_FACE_BUTTONS|ARENA_GUARD_SHOULDER))|host_face_press.buttons;
+            pad.lt=host_face_press.lt;
+            pad.rt=host_face_press.rt;
+            --host_face_press_count;
+            memmove(host_face_presses,host_face_presses+1,host_face_press_count*sizeof *host_face_presses);
+        }else host_face_press_count=0;
+        pad.buttons=kh_menu_map_buttons(pad.buttons,host_nintendo);
+    }
+#if KH_IOS_PATHS
+    extern void kh_touch_pvp_pad(KCtx *,u64,u16 *,u8 *,u8 *);
+    kh_touch_pvp_pad(g,kh_game_frames(),&pad.buttons,&pad.lt,&pad.rt);
+#endif
+    if(kh_cut_enabled) cut_pad_sample(&pad);
+    extern unsigned kh_challenge_title_pad(KCtx *,unsigned);
+    pad.buttons=kh_challenge_title_pad(g,pad.buttons);
+    int menu_captured=kh_menu_pad(g,pad.buttons,pad.lt,pad.rt,pad.lx,pad.ly,pad.rx,pad.ry);
+#if KH_IOS_PATHS
+    extern unsigned kh_arena_field_pad(unsigned,int);
+    pad.buttons=kh_arena_field_pad(pad.buttons,menu_captured);
+#endif
+    if(menu_captured){
+        memset(&pad,0,sizeof pad);
+        host_face_press_count=0;
+    }
+    /* The native game uses the bottom face button for both confirmation and Attack.
+       Arena translates its own logical actions below. Routes use native input. */
+    if(!scripted && !kh_mp_arena_active())
+        pad.buttons=(pad.buttons&~0x3000u)|((pad.buttons&0x1000u)<<1)|((pad.buttons&0x2000u)>>1);
+#if KH_IOS_PATHS
+    extern void kh_arena_spar_input(KCtx *,u16 *,u8 *,u8 *,s16 *,s16 *);
+    kh_arena_spar_input(g,&pad.buttons,&pad.lt,&pad.rt,&pad.lx,&pad.ly);
+    extern unsigned kh_coop_guest_pad(KCtx *,int,u8 *,int,int,int);
+    extern int kh_roster_pad(KCtx *,int,u8 *,u8 *,int,int);
+    if(kh_roster_pad(g,pad.buttons,&pad.lt,&pad.rt,pad.lx,pad.ly)){pad.lx=pad.ly=0;pad.buttons&=~0xf300;}
+    else{
+        unsigned consumed=kh_coop_guest_pad(g,pad.buttons,&pad.lt,pad.rt,pad.lx,pad.ly);
+        if(consumed){
+            pad.lx=pad.ly=0;
+            pad.buttons&=~consumed;
+        }
+    }
+    extern unsigned kh_arena_native_pad(KCtx *,unsigned,u8 *,int);
+    pad.buttons=kh_arena_native_pad(g,pad.buttons,&pad.lt,pad.rt);
+#endif
+    if(!packet || memcmp(&last_pad,&pad,sizeof pad)){ packet++; last_pad=pad; }
+    /* R3 recenters the native camera. Consume the appearance gesture through
+     * the release of both sticks, keeping single-stick presses available. */
+    if((pad.buttons&0xc0)==0xc0) consume_sticks=1;
+    else if(!(pad.buttons&0xc0)) consume_sticks=0;
+    wr32(g,out,packet); wr16(g,out+4,consume_sticks?pad.buttons&~0xc0:pad.buttons); wr8(g,out+6,pad.lt); wr8(g,out+7,pad.rt);
+    wr16(g,out+8,(u16)pad.lx); wr16(g,out+10,(u16)pad.ly); wr16(g,out+12,(u16)pad.rx); wr16(g,out+14,(u16)pad.ry);   /* scripts leave rx/ry 0 */
+    pthread_mutex_unlock(&input_lock); return 0;
+}
+static void input_get(KCtx *g){ kh_cnt_input_calls++; u64 pr=atomic_load(&gfx_presents), sf=nsteps?atomic_load(&game_frames):script_frame(pr); if(!nsteps) hold_check(g,pr);
+    atomic_store(&last_script_frame,sf); SET_RAX(g,kh_input_state(g,(u32)A0(g),A1(g),sf)); }
+IMP(xinput1_4,XInputGetState){ input_get(g); }
+IMP(xinput1_4,XInputGetStateEx){ input_get(g); }
+IMP(xinput1_4,ord100){ input_get(g); }
+static int C_di,C_dev;
+static int h_di(KCtx *g,u64 o,int s,const char *c){ (void)o;(void)c;
+    if(s==3){ wr64(g,A2(g),kh_com_obj(C_dev,16)); SET_RAX(g,0); return 1; }          /* CreateDevice(guid, **ppDevice, outer) */
+    SET_RAX(g,0); return 1; }                                                          /* EnumDevices etc.: S_OK, no callbacks */
+static int h_dev(KCtx *g,u64 o,int s,const char *c){ (void)o;(void)c;
+    if(s==9){
+        u32 size=(u32)A1(g);
+        u8 *state=hp(g,A2(g));
+        memset(state,0,size);
+        /* The title advertises Esc for GAME SETTINGS. XInput View/Back supplies DIK_ESCAPE. */
+        if(size==256 && kh_title_settings_key() && (kh_input_buttons()&0x20)) state[1]=0x80;
+        SET_RAX(g,0); return 1;
+    }
+    SET_RAX(g,0); return 1; }
+void kh_seam_input_init(void){ kh_cut_init(); kh_autosave_init(); kh_xion_init(); kh_input_load(NULL,getenv("KHNMC_INPUT_SCRIPT"));
+    { const char *e=getenv("KH_RUN_GAME_FRAMES"); if(e&&*e) run_game_frames=strtoull(e,0,0); }
+    { const char *im=getenv("KHNMC_INPUT"); extern int kh_run_is_selftest;
+      if(im&&*im&&strcmp(im,"host")&&strcmp(im,"script")) kh_fatal(NULL,"KHNMC_INPUT=%s: known values are host (the platform's game controller as pad 0) and script (KHNMC_INPUT_SCRIPT only)",im);
+      if(im&&!strcmp(im,"host")){
+          if(scripted) kh_warn("input: KHNMC_INPUT=host is not used: an input script is loaded (KHNMC_INPUT_SCRIPT)");
+          else if(kh_run_is_selftest) kh_warn("input: KHNMC_INPUT=host is not used in a selftest run");
+          else { host_pad_on=1; kh_warn("input: host pad 0: the platform's game controller (KHNMC_INPUT=host)"); } } }
+    if(pad_source()){
+        u64 get=kh_host_fn("XInputGetState",rt_imp_xinput1_4__XInputGetState);
+        const char *aliases[]={"XInputGetState","XInputGetStateEx","#2","#100"};
+        for(size_t i=0;i<sizeof aliases/sizeof *aliases;i++) kh_register_proc("xinput1_4.dll",aliases[i],get);
+    }
+    C_di=kh_com_class("di:IDirectInput8",16,0,h_di); C_dev=kh_com_class("di:IDirectInputDevice8",40,0,h_dev); }
+IMP(xinput1_4,ord2){ input_get(g); }
+IMP(xinput1_4,ord3){ kh_cnt_input_calls++; SET_RAX(g,pad_source() && (u32)A0(g)==0?0:1167); }
+IMP(dinput8,DirectInput8Create){ kh_cnt_input_calls++; wr64(g,A3(g),kh_com_obj(C_di,16)); SET_RAX(g,0); }
+IMP(setupapi,SetupDiGetClassDevsW){ kh_cnt_input_calls++; SET_RAX(g,(u64)-1); kh_set_last_error(13); }
+IMP(setupapi,SetupDiEnumDeviceInterfaces){ kh_cnt_input_calls++; kh_set_last_error(259); SET_RAX(g,0); }
+IMP(setupapi,SetupDiDestroyDeviceInfoList){ kh_cnt_input_calls++; SET_RAX(g,1); }
+IMP(hid,HidD_GetHidGuid){ kh_cnt_input_calls++; memset(hp(g,A0(g)),0,16); }
+
+/* The real probe is reached from DInput enumeration, absent on a null host.
+ * Supply the known virtual candidate and bypass WMI only for that product id. */
+#define SCRIPT_PRODUCT 0x028e045e
+void orig_f_131ef0(KCtx *g);
+void f_131ef0(KCtx *g){
+    if(pad_source() && (u32)A1(g)==SCRIPT_PRODUCT){ SET_RAX(g,1); KH_RET(g); return; }
+    orig_f_131ef0(g);
+}
+void kh_input_attach(KCtx *g){
+    if(!pad_source()) return;
+    u64 pad=GS_BASE+0x8bb2a8;
+    wr32(g,pad+0x48,SCRIPT_PRODUCT);
+    memset(hp(g,pad+0x50),0xff,24); /* identity profile for the virtual candidate */
+    kh_call(g,GS_BASE+0x133970,GS_BASE+0x8bb290,pad,0,0);
+    if((s32)rd32(g,pad+0x10)!=0 || !rd64(g,pad+0xb8)) kh_fatal(g,"scripted XInput: native backend installation failed");
+    kh_warn("scripted XInput: native pad 0 backends installed");
+}
+
+/* selftest of the `@hold` directive: the script clock before, at and after the awaited state, late and early */
+int kh_input_hold_selftest(KCtx *g){
+    int checks=0,fails=0;
+#define ICHECK(c) do{ checks++; if(!(c)){ fails++; fprintf(stderr,"input hold selftest FAIL: %s (line %d)\n",#c,__LINE__); } }while(0)
+    void kh_phase_test_set_initial_first(int state,long long present);
+    long long saved=kh_phase_initial_first(3);
+    char path[KH_TMP_MAX]; kh_tmp_path(path,sizeof path,"khnmc-hold-XXXXXX"); int fd=mkstemp(path); ICHECK(fd>=0); if(fd<0) return fails;
+    const char *txt="# hold test\n@hold 165 until initial-state 3\n180 182 A\n"; ICHECK(write(fd,txt,strlen(txt))==(ssize_t)strlen(txt)); close(fd);
+    u64 out=ga_alloc(32,16);
+    kh_phase_test_set_initial_first(3,-1); kh_input_load(g,path);
+    ICHECK(kh_input_hold_pending()==1);
+    ICHECK(script_frame(100)==100 && script_frame(164)==164 && script_frame(165)==164 && script_frame(5000)==164);   /* held */
+    ICHECK(kh_input_state(g,0,out,script_frame(182))==0 && rd16(g,out+4)==0);                                         /* A at 180 is not sampled yet */
+    kh_phase_test_set_initial_first(3,186);                                                                             /* the prompt comes up late */
+    ICHECK(script_frame(186)==164 && script_frame(187)==165 && script_frame(202)==180 && script_frame(1000)==978);
+    ICHECK(kh_input_hold_pending()==0);
+    ICHECK(kh_input_state(g,0,out,script_frame(201))==0 && rd16(g,out+4)==0);
+    ICHECK(kh_input_state(g,0,out,script_frame(202))==0 && rd16(g,out+4)==0x1000);                                    /* A, 16 presents after the prompt */
+    kh_phase_test_set_initial_first(3,101); kh_input_load(g,path);                                                      /* the prompt is up in time: nothing changes */
+    ICHECK(script_frame(101)==101 && script_frame(164)==164 && script_frame(165)==165 && script_frame(180)==180 && kh_input_hold_pending()==0);
+    kh_input_load(g,NULL); ICHECK(script_frame(165)==165 && script_frame(9999)==9999);                                  /* no script, no hold */
+    /* @clock game-frames: after the release the script follows the game thread's frames, whatever the present counter does */
+    { char p2[KH_TMP_MAX]; kh_tmp_path(p2,sizeof p2,"khnmc-hold-XXXXXX"); int f2=mkstemp(p2); ICHECK(f2>=0);
+      if(f2>=0){ const char *t2="@hold 165 until initial-state 3\n@clock game-frames\n180 182 A\n"; ICHECK(write(f2,t2,strlen(t2))==(ssize_t)strlen(t2)); close(f2);
+        u64 sv_gf=atomic_load(&game_frames);
+        kh_phase_test_set_initial_first(3,-1); kh_input_load(g,p2); atomic_store(&game_frames,1000);
+        ICHECK(script_frame(100)==100 && script_frame(400)==164);                                                       /* before the release: presents, held */
+        kh_phase_test_set_initial_first(3,304); ICHECK(script_frame(304)==164);                                         /* released at present 304, game frame 1000 */
+        atomic_store(&game_frames,1010); ICHECK(script_frame(600)==174 && script_frame(9000)==174);                     /* 10 game frames later, however many presents */
+        atomic_store(&game_frames,1016); ICHECK(script_frame(601)==180 && kh_input_state(g,0,out,script_frame(601))==0 && rd16(g,out+4)==0x1000);
+        kh_phase_test_set_initial_first(3,101); kh_input_load(g,p2); atomic_store(&game_frames,50);                     /* in time: anchored at the present of the first poll after the sighting */
+        ICHECK(script_frame(120)==120); atomic_store(&game_frames,110); ICHECK(script_frame(500)==180);
+        atomic_store(&game_frames,sv_gf); unlink(p2); } }
+    unlink(path); ga_free(out); kh_phase_test_set_initial_first(3,saved);
+    kh_input_load(g,getenv("KHNMC_INPUT_SCRIPT"));
+    fprintf(stderr,"kh: input hold selftest: %d checks, %d failures\n",checks,fails);
+    return fails;
+}
+
+/* ---- task 27: selftest of the route steps and of the game-state readers ------------------------------------------------------------
+ * Part 1 drives route_tick with a recorded condition table (the readers are replaced, as other suites replace guest helpers): a state
+ * met early / late / never (the named fatal, in a child process), relative presses and the released frame between two steps, @press,
+ * @select both ways, @expect, the difficulty parameter, the game-frame clock and the load-time fatals.  Part 2 runs the REAL readers
+ * of runtime/route_state.c on synthetic game memory (the globals they read are written, checked and restored). */
+static int t_val[KR_NCOND]; static int t_cursor[KR_NCOND]; static int t_cursor_step;   /* cursor moves by one per DPAD press seen */
+static int t_unread[KR_NCOND];                                                         /* review of task 31: the reader of this kind cannot read the state */
+static int t_cond(KCtx *g,int kind,int arg,u64 n,const KhRouteBase *b){ (void)g;
+    if(kind==KR_FRAMES) return n-b->frame>=(u64)arg;
+    if(t_unread[kind]) return KR_UNREADABLE;
+    const KhRouteCondInfo *ci=&kh_route_cond_info[kind]; return ci->has_arg ? t_val[kind]==arg : t_val[kind]!=0; }
+static int t_cur(KCtx *g,int kind){ (void)g; return t_cursor[kind]; }
+static char t_path[KH_TMP_MAX];
+static int t_load(KCtx *g,const char *txt){
+    kh_tmp_path(t_path,sizeof t_path,"khnmc-route-XXXXXX"); int fd=mkstemp(t_path); if(fd<0) return 0;
+    int ok=write(fd,txt,strlen(txt))==(ssize_t)strlen(txt); close(fd); kh_input_load(g,t_path); unlink(t_path);
+    /* review U35 routes n=8/9: a synthetic route must never end the process (KHNMC_ROUTE_END=exit; kh_selftest removes it).  Set all the
+     * same, the load fails its check and the route stays idle at its end, so the remaining checks still run and count */
+    if(route_exit_at_end){ route_exit_at_end=0; ok=0; fprintf(stderr,"input route selftest: KHNMC_ROUTE_END=exit reached a synthetic route\n"); }
+    return ok; }
+static u16 t_pad(void){ return route_pad.buttons; }
+/* ticks n0..n1 (inclusive) with the recorded table; bits[k] = buttons of counter n0+k (the pad each tick computes for the next frame) */
+static void t_run(KCtx *g,u64 n0,u64 n1,u16 *bits){ for(u64 n=n0;n<=n1;n++){ route_tick(g,n); if(bits) bits[n-n0]=t_pad();
+        for(int k=0;k<KR_NCOND;k++) if(t_cursor_step && (k==KR_TITLE_CHOICE||k==KR_NEWGAME_CHOICE) && t_cursor[k]>=0){   /* the "game" moves the cursor on a new DPAD press */
+            static u16 prev; u16 b=t_pad(); if((b&3) && !(prev&3)) t_cursor[k]+= (b&2)?1:-1; prev=b; } } }
+static KCtx *t_g; static const char *t_fatal_txt; static u64 t_fatal_ticks; static char t_child_path[KH_TMP_MAX];
+static void t_fatal_body(void){ kh_input_load(t_g,t_child_path); t_run(t_g,1,t_fatal_ticks,NULL); _exit(0); }
+/* the script file is written and removed by the parent: a child that ends in a named fatal leaves nothing behind */
+static int t_child(void (*body)(void),char *out,size_t cap){
+    kh_tmp_path(t_child_path,sizeof t_child_path,"khnmc-route-XXXXXX"); int fd=mkstemp(t_child_path); if(fd<0) return -1;
+    int ok=write(fd,t_fatal_txt,strlen(t_fatal_txt))==(ssize_t)strlen(t_fatal_txt); close(fd); if(!ok){ unlink(t_child_path); return -1; }
+    FILE *log=kh_tmpfile(); if(!log){ unlink(t_child_path); return -1; } fflush(stderr);
+    pid_t c=kh_fork(); if(c<0){ fclose(log); unlink(t_child_path); return -1; }
+    if(!c){ dup2(fileno(log),2); body(); _exit(99); }
+    int st=0; waitpid(c,&st,0); unlink(t_child_path); rewind(log); size_t n=fread(out,1,cap-1,log); out[n]=0; fclose(log);
+    return WIFEXITED(st)?WEXITSTATUS(st):-1;
+}
+void kh_phase_test_set_alive(int initial,int title,int newgame); void kh_phase_test_set_initial_state(int st); void kh_phase_test_set_damage(u64 hits,u64 last_frame);
+int kh_phase_initial_alive(void); int kh_phase_title_alive(void); int kh_phase_newgame_alive(void); int kh_phase_initial_state(void); u64 kh_phase_damage_last_frame(void);
+void kh_route_state_test_set_field_cmds(u64 per_frame); void kh_route_state_test_reset(void);
+static int ev6(KCtx *g,int k,int a,u64 n,u64 sf,u64 sh){ KhRouteBase b={sf,sh,kh_mod_item_obs(NULL)}; return kh_route_cond_eval(g,k,a,n,&b); }
+int kh_input_route_selftest(KCtx *g){
+    int checks=0,fails=0; t_g=g;
+#define RCHECK(c) do{ checks++; if(!(c)){ fails++; fprintf(stderr,"input route selftest FAIL: %s (line %d)\n",#c,__LINE__); } }while(0)
+    int (*sv_cond)(KCtx *,int,int,u64,const KhRouteBase *)=cond_fn; int (*sv_cur)(KCtx *,int)=cursor_fn; cond_fn=t_cond; cursor_fn=t_cur;
+    char *sv_env=getenv("KHNMC_ROUTE_DIFFICULTY"); char sv_envv[16]=""; if(sv_env) snprintf(sv_envv,sizeof sv_envv,"%s",sv_env); unsetenv("KHNMC_ROUTE_DIFFICULTY");
+    u16 b[200]; u64 out=ga_alloc(32,16);
+    if(!scripted && !kh_menu_choice("KHNMC_PAD_SWAP_AB") && !kh_menu_choice("KHNMC_PAD_LAYOUT")){
+        int saved_host_pad_on=host_pad_on,saved_nintendo=host_nintendo;
+        host_pad_on=1;
+        for(int nintendo=0;nintendo<=1;nintendo++){
+            host_nintendo=nintendo?1:-1;
+            for(unsigned button=0x1000;button<=0x2000;button<<=1){
+                unsigned raw=nintendo?(button^0x3000):button;
+                kh_input_host_pad_set(raw|0x100,0,0,0,0,0,0);
+                RCHECK(kh_input_state(g,0,out,0)==0 && rd16(g,out+4)==((button^0x3000)|0x100));
+                kh_input_host_pad_set(0,0,0,0,0,0,0);
+                kh_input_state(g,0,out,0);
+            }
+        }
+        host_nintendo=saved_nintendo;
+        host_pad_on=saved_host_pad_on;
+    }
+    /* 1. late: not met at ticks 1..9, met at 10 -> anchor 9, A on counters 10..12, released 13, next step starts at tick 14 */
+    memset(t_val,0,sizeof t_val); memset(t_cursor,0xff,sizeof t_cursor); t_cursor_step=0;
+    RCHECK(t_load(g,"@wait title-menu timeout 500\n+1 +3 A\n@wait field\n+2 +2 B\n") && nsteps==2 && steps[0].nrel==1 && steps[0].maxb==3 && steps[0].timeout==500);
+    t_run(g,1,9,b); RCHECK(cur_step==0 && step_phase==1 && b[8]==0);
+    t_val[KR_TITLE_MENU]=1; t_run(g,10,13,b);
+    RCHECK(steps[0].met==10 && b[0]==0x1000 && b[1]==0x1000 && b[2]==0x1000 && b[3]==0 && cur_step==0);
+    t_val[KR_FIELD]=1; t_run(g,14,16,b);                 /* tick 14: step 2 starts and is met (anchor 13): B on counter 15 only */
+    RCHECK(cur_step==1 && steps[1].met==14 && b[0]==0 && b[1]==0x2000 && b[2]==0 && !route_done);
+    t_run(g,17,17,NULL); RCHECK(route_done && t_pad()==0);   /* tick 17 ends counter 16, the released frame after +2: the route is done */
+    /* the pad goes out through XInputGetState whatever frame number the caller passes: route mode is on the game-frame clock */
+    RCHECK(kh_input_state(g,0,out,123456)==0 && rd16(g,out+4)==0);
+    /* 2. early: the state is already there at the first tick -> A on counters 1..3 */
+    memset(t_val,0,sizeof t_val); t_val[KR_TITLE_MENU]=1;
+    RCHECK(t_load(g,"@wait title-menu\n+1 +3 A\n")); t_run(g,1,4,b);
+    RCHECK(steps[0].met==1 && b[0]==0x1000 && b[2]==0x1000 && b[3]==0 && route_done==0); t_run(g,5,5,NULL); RCHECK(route_done);
+    /* 3. the released frame between two steps whose states are both already there; a wait with no presses hands over in the same tick */
+    memset(t_val,0,sizeof t_val); t_val[KR_TITLE_MENU]=t_val[KR_FIELD]=t_val[KR_BATTLE]=1;
+    RCHECK(t_load(g,"@wait title-menu\n+1 +2 A\n@wait battle\n@wait field\n+1 +1 B\n")); t_run(g,1,6,b);
+    RCHECK(b[0]==0x1000 && b[1]==0x1000 && b[2]==0 && b[3]==0x2000 && b[4]==0 && steps[1].met==4 && steps[2].met==4);
+    /* 4. relative lines: later lines win, sticks, `-` */
+    memset(t_val,0,sizeof t_val); t_val[KR_FIELD]=1;
+    RCHECK(t_load(g,"@wait field\n+1 +4 A 100 -200\n+2 +2 B\n+3 +3 -\n")); t_run(g,1,4,b);
+    RCHECK(b[0]==0x1000 && route_pad.lx==100 && b[1]==0x2000 && b[2]==0 && b[3]==0x1000);
+    RCHECK(kh_input_state(g,0,out,0)==0 && rd16(g,out+4)==0x1000 && (s16)rd16(g,out+8)==100 && (s16)rd16(g,out+10)==-200);
+    /* 5. @press: A for 2 of every 6 frames from the step's first frame until the state; then one released frame before +1 */
+    memset(t_val,0,sizeof t_val);
+    RCHECK(t_load(g,"@press A until field every 6 hold 2 timeout 100\n+1 +1 X\n") && steps[0].every==6 && steps[0].hold==2);
+    t_run(g,1,13,b); RCHECK(b[0]==0x1000 && b[1]==0x1000 && b[2]==0 && b[5]==0 && b[6]==0x1000 && b[7]==0x1000 && b[8]==0 && b[12]==0x1000);
+    t_val[KR_FIELD]=1; t_run(g,14,16,b);              /* tick 14: counter 13 was pressed -> anchor 14, X on counter 15, nothing on 14 */
+    RCHECK(steps[0].met==14 && b[0]==0 && b[1]==0x4000 && b[2]==0);
+    /* 5b. review U35 routes n=4: a pressing step WITHOUT relative lines whose last frame was pressed hands over after one released frame:
+     *     A on counter 1, met at tick 2, counter 2 released, the wait starts and is met at tick 3, its +1 A on counter 3 (before: the wait
+     *     started at tick 2 and pressed counter 2, one continuous A).  A press of the same button by the next @press: the same frame. */
+    memset(t_val,0,sizeof t_val);
+    RCHECK(t_load(g,"@press A until field\n@wait field\n+1 +1 A\n")); t_run(g,1,1,b); RCHECK(b[0]==0x1000 && cur_step==0);
+    t_val[KR_FIELD]=1; t_run(g,2,5,b);
+    RCHECK(steps[0].met==2 && steps[1].started==3 && steps[1].met==3 && b[0]==0 && b[1]==0x1000 && b[2]==0 && route_done);
+    memset(t_val,0,sizeof t_val);
+    RCHECK(t_load(g,"@press A until field\n@press A until battle\n")); t_run(g,1,1,b); t_val[KR_FIELD]=1; t_run(g,2,4,b);
+    RCHECK(steps[0].met==2 && steps[1].started==3 && b[0]==0 && b[1]==0x1000 && b[2]==0x1000);
+    /* ... and a pressing step whose last frame had nothing down still hands over in the same tick (A on counters 1, 2; 3 released) */
+    memset(t_val,0,sizeof t_val);
+    RCHECK(t_load(g,"@press A until field every 6 hold 2\n@wait field\n+1 +1 B\n")); t_run(g,1,3,b); RCHECK(b[0]==0x1000 && b[1]==0x1000 && b[2]==0);
+    t_val[KR_FIELD]=1; t_run(g,4,5,b);
+    RCHECK(steps[0].met==4 && steps[1].met==4 && b[0]==0x2000 && b[1]==0);   /* counter 3 was released: B on counter 4 */
+    /* 6. @select down (1 -> 3) and up (3 -> 0): one DPAD press per row, released frames between, then the relative confirm */
+    memset(t_val,0,sizeof t_val); t_cursor[KR_NEWGAME_CHOICE]=1; t_cursor_step=1;
+    RCHECK(t_load(g,"@select newgame-choice 3 timeout 300\n+1 +3 A\n")); t_run(g,1,40,b);
+    { int downs=0,ups=0,a=0; for(int i=1;i<40;i++){ if((b[i]&2)&&!(b[i-1]&2)) downs++; if((b[i]&1)&&!(b[i-1]&1)) ups++; if(b[i]==0x1000) a++; }
+      if(b[0]&2) downs++;
+      RCHECK(t_cursor[KR_NEWGAME_CHOICE]==3 && downs==2 && ups==0 && a==3 && steps[0].met>0); }
+    t_cursor[KR_NEWGAME_CHOICE]=3; RCHECK(t_load(g,"@select newgame-choice 0\n")); t_run(g,1,60,b);
+    { int ups=0; for(int i=0;i<60;i++) if((b[i]&1)&&(i==0||!(b[i-1]&1))) ups++; RCHECK(t_cursor[KR_NEWGAME_CHOICE]==0 && ups==3 && route_done); }
+    t_cursor_step=0; t_cursor[KR_NEWGAME_CHOICE]=-1;
+    /* 7. `difficulty`: @difficulty, overridden by KHNMC_ROUTE_DIFFICULTY; frames N counts from the step's start */
+    RCHECK(t_load(g,"@difficulty 2\n@wait newgame-choice difficulty\n@expect game-level difficulty\n") && route_difficulty==2 && steps[0].c.arg==0 && steps[1].c.arg==2);
+    setenv("KHNMC_ROUTE_DIFFICULTY","3",1); RCHECK(t_load(g,"@difficulty 2\n@select newgame-choice difficulty\n") && route_difficulty==3 && steps[0].c.arg==1); unsetenv("KHNMC_ROUTE_DIFFICULTY");
+    memset(t_val,0,sizeof t_val); RCHECK(t_load(g,"@wait frames 5\n+1 +1 A\n")); t_run(g,10,16,b);
+    RCHECK(steps[0].met==15 && b[5]==0x1000 && b[4]==0 && b[6]==0);
+    RCHECK(t_load(g,"@wait not field\n") && steps[0].c.neg==1); t_val[KR_FIELD]=1; t_run(g,1,3,NULL); RCHECK(!steps[0].met); t_val[KR_FIELD]=0; t_run(g,4,4,NULL); RCHECK(steps[0].met==4);
+    /* 8. named fatals in a child: a state that never comes, a failed @expect, a cursor that never gets there, bad route files */
+    if(kh_fork_ok()){
+        char o[16384];
+        memset(t_val,0,sizeof t_val);
+        t_fatal_txt="@wait title-menu\n+1 +1 A\n@wait battle timeout 50\n"; t_val[KR_TITLE_MENU]=1; t_fatal_ticks=200;
+        RCHECK(t_child(t_fatal_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"line 3 `@wait battle timeout 50`") &&
+               strstr(o,"a battle is in progress (a hit computed in the last 300 game frames) never came within 50 game frames") && strstr(o,"step 2 of 2") && strstr(o,"game state now:"));
+        t_val[KR_TITLE_MENU]=0; t_fatal_txt="@expect title-menu\n";
+        RCHECK(t_child(t_fatal_body,o,sizeof o)==3 && strstr(o,"route-expect-failed:") && strstr(o,"`@expect title-menu`"));
+        t_fatal_txt="@press A until field timeout 30\n";
+        RCHECK(t_child(t_fatal_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"never came within 30 game frames"));
+        t_cursor[KR_TITLE_CHOICE]=1; t_fatal_txt="@select title-choice 0 timeout 40\n";       /* the cursor never moves (t_cursor_step=0) */
+        RCHECK(t_child(t_fatal_body,o,sizeof o)==3 && strstr(o,"did not reach row 0 within 40 game frames; it is on row 1")); t_cursor[KR_TITLE_CHOICE]=-1;
+        static const struct { const char *txt, *msg; } bad[]={
+            {"@wait field\n+0 +2 A\n","line 2: +A +B BUTTONS [lx ly] with 1 <= A <= B"},
+            {"+1 +2 A\n","line 1: a relative line (+A +B) needs a step"},
+            {"@wait field\n10 12 A\n","line 2 is a frame-numbered line"},
+            {"@hold 165 until initial-state 3\n@wait field\n","line 1 is a frame-numbered line"},
+            {"@wait sunshine\n","line 1: unknown condition"},
+            {"@wait initial-state 64\n","line 1: the condition's number is out of range"},
+            {"@select field 1\n","line 1: @select moves title-choice or newgame-choice"},
+            {"@select newgame-choice\n","line 1: @select title-choice|newgame-choice N"},
+            {"@press A until field every 2 hold 2\n","line 1: @press: hold must be shorter than every"},
+            {"@expect field timeout 5\n","line 1: unknown option"},
+            {"@select newgame-choice difficulty\n","uses `difficulty` in a condition but sets none"},
+            {"@difficulty 1\n@select newgame-choice difficulty\n","`difficulty` in a newgame-choice is a New Game row"},
+            {"@frobnicate\n","line 1: unknown directive"},
+        };
+        for(size_t i=0;i<sizeof bad/sizeof *bad;i++){ t_fatal_txt=bad[i].txt; t_fatal_ticks=1;
+            int st=t_child(t_fatal_body,o,sizeof o); RCHECK(st==3 && strstr(o,"scripted XInput: ") && strstr(o,bad[i].msg)); if(st!=3||!strstr(o,bad[i].msg)) fprintf(stderr,"  case %zu: status %d, %zu bytes: %.400s\n",i,st,strlen(o),o); }
+        t_fatal_ticks=200;
+    } else kh_selftest_not_run("input route","route time-out / expect / select / load fatals (named fatals in a child)",16);
+    /* 9. old scripts are untouched by the route code: a frame-numbered script keeps its ranges and has no steps */
+    RCHECK(t_load(g,"# old\n@hold 165 until initial-state 3\n@clock game-frames\n180 182 A\n240 242 DPAD_UP+DPAD_LEFT\n") && nsteps==0 && nranges==2 && hold_frame==165 && clock_game==1);
+    kh_input_load(g,NULL); cond_fn=sv_cond; cursor_fn=sv_cur;
+    /* Part 2: the real readers on synthetic memory */
+    {
+        int sa_i=kh_phase_initial_alive(), sa_t=kh_phase_title_alive(), sa_n=kh_phase_newgame_alive(), sa_s=kh_phase_initial_state(); u64 sa_h=kh_phase_damage_hits(), sa_l=kh_phase_damage_last_frame();
+        static const u64 G[]={0xb1d5d0,0xb1d5d8,0xb1d5e4,0xb1d5ec,0x9006b0,0xb1d7e0,0xb1d800,0xb1d808,0x9abd48,0x717008,0x2a16310};
+        u64 saved[sizeof G/sizeof *G]; for(size_t i=0;i<sizeof G/sizeof *G;i++) saved[i]=rd64(g,GS_BASE+G[i]);
+        u64 lay=ga_calloc(1,0x100), menu=ga_calloc(1,0x10), ctx=ga_calloc(1,0x20), ngl=ga_calloc(1,0x620), list=ga_calloc(1,0x30), win=ga_calloc(1,0x600);
+#define EV(k,a) ev6(g,(k),(a),1000,990,0)
+        kh_phase_test_set_alive(1,0,0); kh_phase_test_set_initial_state(14);
+        RCHECK(EV(KR_INITIAL_STATE,14) && !EV(KR_INITIAL_STATE,3)); kh_phase_test_set_alive(0,0,0); RCHECK(!EV(KR_INITIAL_STATE,14));
+        /* title */
+        wr64(g,GS_BASE+0xb1d5d0,lay); wr64(g,GS_BASE+0xb1d5d8,0); wr32(g,GS_BASE+0xb1d5ec,0); wr8(g,GS_BASE+0x9006b0,0); wr32(g,lay+0xe0,12); wr32(g,GS_BASE+0xb1d5e4,0);
+        RCHECK(!EV(KR_TITLE_SCREEN,-1));                                    /* the title task is not running */
+        kh_phase_test_set_alive(0,1,0);
+        RCHECK(EV(KR_TITLE_SCREEN,-1) && !EV(KR_TITLE_MENU,-1)); wr32(g,lay+0xe0,17); RCHECK(!EV(KR_TITLE_SCREEN,-1)); wr32(g,lay+0xe0,13); RCHECK(EV(KR_TITLE_SCREEN,-1));
+        wr64(g,GS_BASE+0xb1d5d8,menu); RCHECK(!EV(KR_TITLE_SCREEN,-1) && EV(KR_TITLE_MENU,-1) && EV(KR_TITLE_CHOICE,0) && !EV(KR_TITLE_CHOICE,1) && kh_route_cursor(g,KR_TITLE_CHOICE)==0);
+        wr8(g,GS_BASE+0x9006b0,1); RCHECK(!EV(KR_TITLE_MENU,-1) && kh_route_cursor(g,KR_TITLE_CHOICE)==-1); wr8(g,GS_BASE+0x9006b0,0);
+        wr64(g,GS_BASE+0xb1d5d0,0); RCHECK(!EV(KR_TITLE_MENU,-1)); wr64(g,GS_BASE+0xb1d5d0,lay);
+        /* New Game menu */
+        wr32(g,GS_BASE+0xb1d5ec,1); RCHECK(!EV(KR_TITLE_MENU,-1));
+        wr64(g,GS_BASE+0xb1d800,ctx); wr64(g,GS_BASE+0xb1d808,ngl); wr64(g,GS_BASE+0xb1d7e0,list);
+        wr32(g,ctx,0); wr32(g,ctx+4,1); wr32(g,ngl+0x614,0x1d); wr16(g,list,0); wr16(g,list+0x12,1); wr16(g,list+0x16,4);
+        RCHECK(!EV(KR_NEWGAME_DIALOG,0));                                   /* the menu task is not running */
+        kh_phase_test_set_alive(0,1,1);
+        RCHECK(EV(KR_NEWGAME_DIALOG,0) && !EV(KR_NEWGAME_DIALOG,1) && EV(KR_NEWGAME_CHOICE,1) && kh_route_cursor(g,KR_NEWGAME_CHOICE)==1);
+        wr16(g,list,2); wr16(g,list+0x12,3); RCHECK(kh_route_cursor(g,KR_NEWGAME_CHOICE)==1);             /* (2+3) mod 4 */
+        wr16(g,list+0x16,0); RCHECK(kh_route_cursor(g,KR_NEWGAME_CHOICE)==5 && EV(KR_NEWGAME_CHOICE,5)); wr16(g,list+0x16,4);   /* no modulo when +0x16 is 0 */
+        wr32(g,ctx+4,0); RCHECK(!EV(KR_NEWGAME_DIALOG,0) && kh_route_cursor(g,KR_NEWGAME_CHOICE)==-1); wr32(g,ctx+4,1);
+        wr32(g,ngl+0x614,0x1c); RCHECK(!EV(KR_NEWGAME_DIALOG,0)); wr32(g,ngl+0x614,0x1d);
+        wr32(g,ctx,2); RCHECK(EV(KR_NEWGAME_DIALOG,2)); wr32(g,ctx,7); RCHECK(!EV(KR_NEWGAME_DIALOG,2) && kh_route_cursor(g,KR_NEWGAME_CHOICE)==-1);
+        kh_phase_test_set_alive(0,0,0);
+        /* save, field, windows, battle */
+        wr32(g,GS_BASE+0x9abd48,3); RCHECK(EV(KR_GAME_LEVEL,3) && !EV(KR_GAME_LEVEL,1));
+        wr64(g,GS_BASE+0x2a16310,0); wr8(g,GS_BASE+0x717008,0x12); kh_route_state_test_set_field_cmds(1);
+        RCHECK(EV(KR_FIELD,-1) && !EV(KR_MESSAGE,-1));
+        wr8(g,GS_BASE+0x717008,0xff); RCHECK(!EV(KR_FIELD,-1)); wr8(g,GS_BASE+0x717008,0x12);
+        kh_route_state_test_set_field_cmds(0); RCHECK(!EV(KR_FIELD,-1)); kh_route_state_test_set_field_cmds(1);
+        wr64(g,GS_BASE+0x2a16310,win); wr32(g,win+0xa0,2); wr32(g,win+0x260,1); wr64(g,win+0x5c0,0); wr32(g,win+0xac,0);
+        RCHECK(EV(KR_MESSAGE,-1) && !EV(KR_FIELD,-1));
+        wr32(g,win+0x260,2); RCHECK(EV(KR_MESSAGE,-1)); wr32(g,win+0xa0,1); RCHECK(!EV(KR_MESSAGE,-1) && EV(KR_FIELD,-1));
+        wr32(g,win+0xa0,2); wr64(g,win+0x5c0,win); RCHECK(!EV(KR_MESSAGE,-1)); wr64(g,GS_BASE+0x2a16310,0);
+        kh_phase_test_set_damage(5,800);
+        RCHECK(ev6(g,KR_BATTLE,-1,1000,0,0) && ev6(g,KR_BATTLE,-1,1100,0,0) && !ev6(g,KR_BATTLE,-1,1101,0,0));
+        RCHECK(ev6(g,KR_HITS,2,1000,0,3) && !ev6(g,KR_HITS,3,1000,0,3));
+        kh_phase_test_set_damage(0,0); RCHECK(!ev6(g,KR_BATTLE,-1,10,0,0));
+        RCHECK(ev6(g,KR_FRAMES,10,1000,990,0) && !ev6(g,KR_FRAMES,11,1000,990,0));
+        { char sum[700]; kh_route_state_summary(g,1000,sum,sizeof sum); RCHECK(strstr(sum,"game-level=3") && strstr(sum,"world=12") && strstr(sum,"battle=0")); }
+#undef EV
+        for(size_t i=0;i<sizeof G/sizeof *G;i++) wr64(g,GS_BASE+G[i],saved[i]);
+        ga_free(lay); ga_free(menu); ga_free(ctx); ga_free(ngl); ga_free(list); ga_free(win);
+        kh_phase_test_set_alive(sa_i,sa_t,sa_n); kh_phase_test_set_initial_state(sa_s); kh_phase_test_set_damage(sa_h,sa_l); kh_route_state_test_reset();
+    }
+    ga_free(out);
+    if(sv_env) setenv("KHNMC_ROUTE_DIFFICULTY",sv_envv,1);
+    kh_input_load(g,getenv("KHNMC_INPUT_SCRIPT"));
+    fprintf(stderr,"kh: input route selftest: %d checks, %d failures\n",checks,fails);
+#undef RCHECK
+    return fails;
+}
+
+/* ---- task 29: selftest of @goto, @select command-row / command-id, the new conditions and the readers behind them -----------------
+ * Part 1 drives the step machine with recorded readers (position, camera, enemies, cursor) and a small simulated player who runs 10
+ * map units per frame along heading = camera yaw + atan2(lx, ly), the mapping traced in the field (run-N29/disc1).  Part 2 runs the
+ * REAL readers of runtime/route_state.c on synthetic game memory: every global they read is saved, written, checked and restored. */
+static float t29_x, t29_z, t29_cam, t29_ex, t29_ez; static int t29_pos_ok=1, t29_cam_ok=1, t29_frozen, t29_enemies, t29_cursor=-1, t29_step;
+static u16 t29_rows[8]; static int t29_nrows;
+static int t29_pos(KCtx *g,float *x,float *y,float *z,float *h){ (void)g; if(!t29_pos_ok) return 0; *x=t29_x; *y=0; *z=t29_z; if(h) *h=0; return 1; }
+static int t29_yaw(KCtx *g,float *y){ (void)g; if(!t29_cam_ok) return 0; *y=t29_cam; return 1; }
+static int t29_enemy(KCtx *g,float px,float pz,float *nx,float *nz,float *nd){ (void)g; if(t29_enemies<=0) return 0; *nx=t29_ex; *nz=t29_ez; *nd=hypotf(t29_ex-px,t29_ez-pz); return t29_enemies; }
+static int t29_cur(KCtx *g,int kind){ (void)g; return kind==KR_COMMAND_ROW||kind==KR_COMMAND_ID?t29_cursor:-1; }
+static int t29_target(KCtx *g,int kind,int arg){ (void)g; if(kind!=KR_COMMAND_ID) return arg; for(int i=0;i<t29_nrows;i++) if(t29_rows[i]==arg) return i; return -1; }
+static float t29_maxdev;                                   /* largest angle between the stick's heading and the true bearing */
+static void t29_run(KCtx *g,u64 n0,u64 n1,float tx,float tz){
+    static u16 prev;
+    for(u64 n=n0;n<=n1;n++){ route_tick(g,n);
+        s16 lx=route_pad.lx, ly=route_pad.ly;
+        if((lx||ly) && !t29_frozen){ float h=t29_cam+atan2f((float)lx,(float)ly), m=hypotf((float)lx,(float)ly)/32767.0f;
+            float want=atan2f(tx-t29_x,tz-t29_z), dev=fabsf(remainderf(h-want,6.2831853f)); if(dev>t29_maxdev) t29_maxdev=dev;
+            t29_x+=sinf(h)*10.0f*m; t29_z+=cosf(h)*10.0f*m; }
+        u16 b=route_pad.buttons; if(t29_step && t29_cursor>=0 && (b&3) && !(prev&3)){ t29_cursor+=(b&2)?1:-1; if(t29_cursor<0) t29_cursor=t29_nrows-1; if(t29_cursor>=t29_nrows) t29_cursor=0; } prev=b; } }
+/* the id 0x4ad390 would give p in a table of the test's own: the window's slot (a new one if the window has none), low 25 bits */
+static u32 t29_id(KCtx *g,u64 p){
+    const u64 T=GS_BASE+0x2b0d720ull; u64 base=p&~0x1ffffffull; int free_slot=-1;
+    for(int i=0;i<64;i++){ u64 b=rd64(g,T+8ull*(u64)i); if(b==base) return 0x80000000u|((u32)i<<25)|(u32)(p&0x1ffffff); if(b==~0ull&&free_slot<0) free_slot=i; }
+    if(free_slot<0) return 0;
+    wr64(g,T+8ull*(u64)free_slot,base); return 0x80000000u|((u32)free_slot<<25)|(u32)(p&0x1ffffff);
+}
+static u64 t29_ticks; static void t29_fatal_body(void){ kh_input_load(t_g,t_child_path); t29_run(t_g,1,t29_ticks,0,0); _exit(0); }
+void kh_route_state_test_reset(void);
+int kh_input_route29_selftest(KCtx *g){
+    int checks=0,fails=0; t_g=g;
+#define NCHECK(c) do{ checks++; if(!(c)){ fails++; fprintf(stderr,"input route N29 selftest FAIL: %s (line %d)\n",#c,__LINE__); } }while(0)
+    int (*sv_cond)(KCtx *,int,int,u64,const KhRouteBase *)=cond_fn; int (*sv_cur)(KCtx *,int)=cursor_fn; int (*sv_tgt)(KCtx *,int,int)=target_fn;
+    int (*sv_pos)(KCtx *,float *,float *,float *,float *)=pos_fn; int (*sv_yaw)(KCtx *,float *)=yaw_fn; int (*sv_en)(KCtx *,float,float,float *,float *,float *)=enemy_fn;
+    char *sv_env=getenv("KHNMC_ROUTE_DIFFICULTY"); char sv_envv[16]=""; if(sv_env) snprintf(sv_envv,sizeof sv_envv,"%s",sv_env); unsetenv("KHNMC_ROUTE_DIFFICULTY");
+    cond_fn=t_cond; cursor_fn=t29_cur; target_fn=t29_target; pos_fn=t29_pos; yaw_fn=t29_yaw; enemy_fn=t29_enemy;
+    memset(t_val,0,sizeof t_val);
+    /* 1. the stick: camera-relative, unit length (scale 1) or 0.6 near the target */
+    { s16 lx,ly;
+      kh_route_goto_stick(0,0,0,100,0,1,&lx,&ly);              NCHECK(lx==0 && ly==32767);              /* straight ahead */
+      kh_route_goto_stick(0,0,100,0,0,1,&lx,&ly);              NCHECK(lx==32767 && ly==0);              /* to the right of a camera looking along +z */
+      kh_route_goto_stick(0,0,100,0,1.5707963f,1,&lx,&ly);     NCHECK(lx==0 && ly==32767);              /* camera looking along +x: ahead */
+      kh_route_goto_stick(0,0,0,100,1.5707963f,1,&lx,&ly);     NCHECK(lx==-32767 && ly==0);             /* ... then +z is to its left */
+      kh_route_goto_stick(0,0,0,-100,0,1,&lx,&ly);             NCHECK(lx==0 && ly==-32767);             /* behind */
+      kh_route_goto_stick(0,0,0,100,0,0.6f,&lx,&ly);           NCHECK(lx==0 && ly==19660); }
+    /* 2. parse */
+    NCHECK(t_load(g,"@goto 100 -200.5 radius 30 stall 50 timeout 900\n") && nsteps==1 && steps[0].type==ST_GOTO && steps[0].gx==100.0f && steps[0].gz==-200.5f &&
+           steps[0].radius==30.0f && steps[0].stall==50 && steps[0].timeout==900 && !steps[0].has_until && !steps[0].to_enemy && steps[0].c.kind==-1);
+    NCHECK(t_load(g,"@goto 1 2 press A+Y every 6 hold 5\n") && steps[0].pad.buttons==0x9000 && steps[0].every==6 && steps[0].hold==5);
+    NCHECK(t_load(g,"@goto enemy radius 150 until enemies-at-most 0 stall 400\n") && nsteps==1 && steps[0].to_enemy && steps[0].has_until && steps[0].c.kind==KR_ENEMIES_AT_MOST && steps[0].c.arg==0 && steps[0].stall==400);
+    NCHECK(t_load(g,"@goto 1 2 until not area 2\n") && steps[0].has_until && steps[0].c.kind==KR_AREA && steps[0].c.neg && steps[0].radius==100.0f && steps[0].stall==240);
+    NCHECK(t_load(g,"@select command-row 2\n@select command-id 23\n+1 +3 A\n") && nsteps==2 && steps[0].type==ST_SELECT && steps[0].c.kind==KR_COMMAND_ROW && steps[1].c.kind==KR_COMMAND_ID && steps[1].c.arg==23);
+    { static const struct { const char *t; int kind, arg; } cs[]={{"@wait hp-below-max\n",KR_HP_BELOW_MAX,-1},{"@wait mp-below-max\n",KR_MP_BELOW_MAX,-1},{"@wait hp-at-most 30\n",KR_HP_AT_MOST,30},
+          {"@wait mp-at-most 0\n",KR_MP_AT_MOST,0},{"@wait command-depth 2\n",KR_COMMAND_DEPTH,2},{"@wait command-row 3\n",KR_COMMAND_ROW,3},{"@wait command-id 23\n",KR_COMMAND_ID,23},
+          {"@wait command-has 3\n",KR_COMMAND_HAS,3},{"@wait world 18\n",KR_WORLD,18},{"@wait area 3\n",KR_AREA,3},{"@wait menu-open\n",KR_MENU_OPEN,-1},{"@wait not mission\n",KR_MISSION,-1},
+          {"@wait enemies-at-most 0\n",KR_ENEMIES_AT_MOST,0},{"@wait item-uses 1\n",KR_ITEM_USES,1},{"@expect item-drain\n",KR_ITEM_DRAIN,-1},{"@expect item-heal\n",KR_ITEM_HEAL,-1}};
+      for(size_t i=0;i<sizeof cs/sizeof *cs;i++) NCHECK(t_load(g,cs[i].t) && nsteps==1 && steps[0].c.kind==cs[i].kind && steps[0].c.arg==cs[i].arg); }
+    /* 3. @goto reaches its point: every pressed frame's heading points at the target, met within the radius, then released */
+    t29_x=0; t29_z=0; t29_cam=0.3f; t29_frozen=0; t29_pos_ok=t29_cam_ok=1; t29_maxdev=0;
+    NCHECK(t_load(g,"@goto 300 400 radius 30 stall 50 timeout 900\n")); t29_run(g,1,80,300,400);
+    NCHECK(steps[0].met>0 && steps[0].met<80 && hypotf(t29_x-300,t29_z-400)<=30.0f && t29_maxdev<0.001f && route_done && route_pad.lx==0 && route_pad.ly==0);
+    NCHECK(steps[0].met>=46 && steps[0].met<=53);              /* 500 units at 10 per frame, 6 per frame inside 60: about 48 frames */
+    /* met within the radius after a pressed frame: one released frame (no stick, no button), then the step's relative press */
+    t29_x=0; t29_z=0; t29_cam=0; NCHECK(t_load(g,"@goto 0 300 radius 30\n+1 +1 A\n"));
+    { u64 n=1; for(;n<=60 && !steps[0].met;n++) t29_run(g,n,n,0,300); u64 m=steps[0].met;
+      NCHECK(m>0 && route_pad.lx==0 && route_pad.ly==0 && route_pad.buttons==0); t29_run(g,m+1,m+1,0,300); NCHECK(route_pad.buttons==0x1000); }
+    /* review U35 routes n=4: the stick alone does not hold a hand-off back: the next @goto starts in the tick the first is met and keeps walking */
+    t29_x=0; t29_z=0; t29_cam=0; NCHECK(t_load(g,"@goto 0 300 radius 30\n@goto 0 600 radius 30\n"));
+    { u64 n=1; for(;n<=60 && !steps[0].met;n++) t29_run(g,n,n,0,300); u64 m=steps[0].met;
+      NCHECK(m>0 && steps[1].started==m && route_pad.ly>0 && route_pad.buttons==0); }
+    /* the camera turns while he walks: the stick follows it */
+    t29_x=0; t29_z=0; t29_maxdev=0; NCHECK(t_load(g,"@goto -400 -300 radius 30\n"));
+    for(u64 n=1;n<=60;n++){ t29_cam=0.05f*(float)n; t29_run(g,n,n,-400,-300); }
+    NCHECK(steps[0].met>0 && t29_maxdev<0.001f);
+    /* `until`: met when the condition holds, wherever he is; the released frame comes before the next step's press */
+    t29_x=0; t29_z=0; t29_cam=0; memset(t_val,0,sizeof t_val);
+    NCHECK(t_load(g,"@goto 0 5000 until area 1\n+1 +1 A\n")); t29_run(g,1,4,0,5000); NCHECK(!steps[0].met && route_pad.ly>0);
+    t_val[KR_AREA]=1; t29_run(g,5,5,0,5000); NCHECK(steps[0].met==5 && route_pad.ly==0 && route_pad.buttons==0);
+    t29_run(g,6,6,0,5000); NCHECK(route_pad.buttons==0x1000);   /* anchor 5 (the last frame was pressed): A on counter 6 */
+    t_val[KR_AREA]=0;
+    /* @goto enemy: walks to the nearest one; no enemy = nothing to walk to = met at once without a press */
+    t29_x=0; t29_z=0; t29_cam=0; t29_enemies=2; t29_ex=0; t29_ez=200; t29_maxdev=0;
+    NCHECK(t_load(g,"@goto enemy radius 50\n")); t29_run(g,1,40,0,200); NCHECK(steps[0].met>0 && fabsf(t29_z-150)<=10.0f && t29_maxdev<0.001f);
+    t29_enemies=0; NCHECK(t_load(g,"@goto enemy radius 50\n")); t29_run(g,1,1,0,0); NCHECK(steps[0].met==1 && route_pad.lx==0 && route_pad.ly==0);
+    /* no camera: no stick (the position is still watched) */
+    t29_x=0; t29_z=0; t29_cam_ok=0; NCHECK(t_load(g,"@goto 0 500 stall 100\n")); t29_run(g,1,10,0,500); NCHECK(route_pad.lx==0 && route_pad.ly==0 && t29_z==0); t29_cam_ok=1;
+    /* 4. @select on the command menu: row by DPAD, command id by its row; a command id that is not in the list never matches */
+    t29_rows[0]=1; t29_rows[1]=104; t29_rows[2]=3; t29_rows[3]=104; t29_nrows=4; t29_cursor=0; t29_step=1;
+    { u16 b[100]; NCHECK(t_load(g,"@select command-row 2 timeout 200\n+1 +3 A\n"));
+      for(u64 n=1;n<=60;n++){ t29_run(g,n,n,0,0); b[n-1]=route_pad.buttons; }
+      int downs=0,ups=0,a=0; for(int i=0;i<60;i++){ if((b[i]&2)&&(i==0||!(b[i-1]&2))) downs++; if((b[i]&1)&&(i==0||!(b[i-1]&1))) ups++; if(b[i]==0x1000) a++; }
+      NCHECK(t29_cursor==2 && downs==2 && ups==0 && a==3 && route_done); }
+    t29_rows[0]=23; t29_rows[1]=21; t29_rows[2]=20; t29_nrows=3; t29_cursor=2;
+    NCHECK(t_load(g,"@select command-id 23 timeout 200\n")); t29_run(g,1,60,0,0); NCHECK(t29_cursor==0 && steps[0].met>0);
+    t29_step=0;
+    /* 5. named fatals in a child: stall, unreadable position, time-out, a command that is not in the list, bad lines */
+    if(kh_fork_ok()){
+        char o[16384];
+        t29_x=0; t29_z=0; t29_cam=0; t29_frozen=1; t_fatal_txt="@goto 500 0 stall 40\n"; t29_ticks=200;
+        NCHECK(t_child(t29_fatal_body,o,sizeof o)==3 && strstr(o,"route-goto-stalled:") && strstr(o,"no progress toward (500, 0) for 40 game frames") && strstr(o,"the player is at (0, 0), 500 away"));
+        t29_frozen=0; t29_pos_ok=0; t_fatal_txt="@goto 500 0 stall 40\n";
+        NCHECK(t_child(t29_fatal_body,o,sizeof o)==3 && strstr(o,"route-goto-stalled:") && strstr(o,"could not be read for 40 game frames"));
+        t29_pos_ok=1; t_fatal_txt="@goto 5000 0 timeout 30\n";
+        NCHECK(t_child(t29_fatal_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"did not get within 100 of (5000, 0) within 30 game frames"));
+        t29_enemies=1; t29_ex=3000; t29_ez=0; t29_frozen=1; t_fatal_txt="@goto enemy stall 30\n";
+        NCHECK(t_child(t29_fatal_body,o,sizeof o)==3 && strstr(o,"no progress toward the nearest enemy (3000, 0) for 30 game frames"));
+        t29_frozen=0; t29_enemies=0;
+        t29_rows[0]=1; t29_rows[1]=104; t29_nrows=2; t29_cursor=0; t_fatal_txt="@select command-id 999 timeout 40\n";
+        NCHECK(t_child(t29_fatal_body,o,sizeof o)==3 && strstr(o,"did not reach a row of command 999 within 40 game frames; that row is -1"));
+        static const struct { const char *txt, *msg; } bad[]={
+            {"@goto 1\n","line 1: @goto X Z|enemy"}, {"@goto a b\n","line 1: @goto X Z: X and Z are map coordinates"}, {"@goto 1 2 radius\n","line 1: @goto: radius, stall and timeout take a number"},
+            {"@goto 1 2 speed 3\n","line 1: unknown option for @goto"}, {"@goto 1 2 until\n","line 1: a condition is missing"}, {"@goto 1 2 until area 1 until area 2\n","line 1: @goto: one `until` only"},
+            {"@select command-row\n","line 1: @select title-choice|newgame-choice N (or command-row N, command-id N)"}, {"@wait hp-at-most\n","line 1: this condition takes a number"},
+            {"@wait world 255\n","line 1: the condition's number is out of range"}, {"@select hp-at-most 3\n","line 1: @select moves title-choice or newgame-choice"},
+            {"@wait sunshine\n","enemies-at-most"},
+        };
+        for(size_t i=0;i<sizeof bad/sizeof *bad;i++){ t_fatal_txt=bad[i].txt; t29_ticks=1;
+            int st=t_child(t29_fatal_body,o,sizeof o); NCHECK(st==3 && strstr(o,"scripted XInput: ") && strstr(o,bad[i].msg)); if(st!=3||!strstr(o,bad[i].msg)) fprintf(stderr,"  case %zu: status %d: %.300s\n",i,st,o); }
+    } else kh_selftest_not_run("input route N29","@goto / @select / load fatals (named fatals in a child)",16);
+    kh_input_load(g,NULL);
+    cond_fn=sv_cond; cursor_fn=sv_cur; target_fn=sv_tgt; pos_fn=sv_pos; yaw_fn=sv_yaw; enemy_fn=sv_en;
+    /* Part 2: the real readers on synthetic memory */
+    {
+        const u64 FCB=GS_BASE+0x2a10620ull, POOL=GS_BASE+0x2a17290ull, SH=POOL+79*0x278ull;
+        static const struct { u64 a, n; } R[]={{0x2a10620+0x28,0x200},{0x2a10620+0x9a8,8},{0x2a10620+0xae0,8},{0x2a10620+0xaf0,0x80},{0x2a17290+79*0x278,0x278},{0x717008,2},
+            {0xac1020,0x880},{0xac1b50,0x80},{0x9006b0,1},{0x2a114a0,0x180},{0x2a171c8,8},{0x2b0d720,0x200}};
+        u8 *sv[sizeof R/sizeof *R]; for(size_t i=0;i<sizeof R/sizeof *R;i++){ sv[i]=malloc(R[i].n); memcpy(sv[i],(void*)XL(g,GS_BASE+R[i].a),R[i].n); }
+        for(int i=0;i<64;i++) wr64(g,GS_BASE+0x2b0d720ull+8ull*(u64)i,~0ull);              /* an empty table of the test's own */
+        u64 obj=ga_calloc(1,0xe00), e1=ga_calloc(1,0xe00), e2=ga_calloc(1,0xe00), e3=ga_calloc(1,0xe00), c_zako=ga_calloc(1,16), c_boss=ga_calloc(1,16), c_sora=ga_calloc(1,16);
+        KhPlayerSheet ps; KhCommandMenu cm; float x,y,z,h,cy;
+#define EV(k,a) ev6(g,(k),(a),1000,990,0)
+#define WF(a,v) do{ float f_=(v); u32 u_; memcpy(&u_,&f_,4); wr32(g,(a),u_); }while(0)
+        wr8(g,GS_BASE+0x717008,0x12); wr8(g,GS_BASE+0x717009,0x02); wr64(g,FCB+0xae0,obj); wr64(g,obj+0x5c0,SH);
+        wr32(g,SH,45); wr32(g,SH+4,60); wr32(g,SH+0x180,120); wr32(g,SH+0x184,120); wr32(g,SH+0x260,12);
+        NCHECK(kh_route_player_sheet(g,&ps) && ps.hp==45 && ps.hp_max==60 && ps.mp==120 && ps.mp_max==120 && ps.chr==12 && ps.sheet==SH && ps.obj==obj);
+        NCHECK(EV(KR_HP_BELOW_MAX,-1) && !EV(KR_MP_BELOW_MAX,-1) && EV(KR_HP_AT_MOST,45) && !EV(KR_HP_AT_MOST,44) && EV(KR_MP_AT_MOST,120) && !EV(KR_MP_AT_MOST,119));
+        wr32(g,SH,60); NCHECK(!EV(KR_HP_BELOW_MAX,-1)); wr32(g,SH+0x180,7); NCHECK(EV(KR_MP_BELOW_MAX,-1));
+        wr64(g,obj+0x5c0,SH+4); NCHECK(!kh_route_player_sheet(g,&ps) && EV(KR_HP_AT_MOST,1000)==KR_UNREADABLE);   /* not a record of the pool: unreadable (review of task 31), not "false" */
+        wr64(g,obj+0x5c0,POOL-0x278); NCHECK(!kh_route_player_sheet(g,&ps));
+        wr64(g,obj+0x5c0,0xefaccafeefaccafeull); NCHECK(!kh_route_player_sheet(g,&ps) && !kh_route_player_pos(g,&x,&y,&z,&h));   /* a player being built */
+        wr64(g,obj+0x5c0,SH); wr8(g,GS_BASE+0x717008,0xff); NCHECK(!kh_route_player_sheet(g,&ps) && kh_route_world(g)==-1 && kh_route_area(g)==-1); wr8(g,GS_BASE+0x717008,0x12);
+        NCHECK(kh_route_world(g)==0x12 && kh_route_area(g)==2 && EV(KR_WORLD,18) && EV(KR_AREA,2) && !EV(KR_AREA,3));
+        wr8(g,GS_BASE+0x717009,0xff); NCHECK(kh_route_area(g)==-1); wr8(g,GS_BASE+0x717009,0x02);
+        /* position and facing */
+        WF(obj+0x670,100.0f); WF(obj+0x674,-10.0f); WF(obj+0x678,-200.0f); WF(obj+0x67c,1.0f); WF(obj+0x68c,2.5f);
+        NCHECK(kh_route_player_pos(g,&x,&y,&z,&h) && x==100.0f && y==-10.0f && z==-200.0f && h==2.5f);
+        WF(obj+0x678,NAN); NCHECK(!kh_route_player_pos(g,&x,&y,&z,&h)); WF(obj+0x678,-200.0f);
+        /* camera: 0x19ce40(0)'s record, eye +0x48, look-at +0x58 */
+        wr32(g,GS_BASE+0xac1838,0); wr8(g,GS_BASE+0xac183c,0); u64 B=GS_BASE+0xac1b50ull, A3=GS_BASE+0xac1020ull+3*0x80;
+        WF(B+0x48,0); WF(B+0x50,0); WF(B+0x58,0); WF(B+0x60,100); NCHECK(kh_route_camera_yaw(g,&cy) && fabsf(cy)<1e-6f);
+        WF(B+0x58,100); WF(B+0x60,0); NCHECK(kh_route_camera_yaw(g,&cy) && fabsf(cy-1.5707963f)<1e-5f);
+        WF(B+0x48,436.7f); WF(B+0x50,-3874.6f); WF(B+0x58,759.4f); WF(B+0x60,-3601.9f); NCHECK(kh_route_camera_yaw(g,&cy) && fabsf(cy-atan2f(322.7f,272.7f))<1e-4f);   /* run-N29/disc1 gf 1456 */
+        WF(B+0x58,436.9f); WF(B+0x60,-3874.4f); NCHECK(!kh_route_camera_yaw(g,&cy));                              /* looking straight down */
+        wr8(g,GS_BASE+0xac183c,1); wr32(g,GS_BASE+0xac1838,3); WF(A3+0x48,0); WF(A3+0x50,0); WF(A3+0x58,-50); WF(A3+0x60,0);
+        NCHECK(kh_route_camera_yaw(g,&cy) && fabsf(cy+1.5707963f)<1e-5f);                                            /* the other record set, index 3 */
+        wr32(g,GS_BASE+0xac1838,16); NCHECK(!kh_route_camera_yaw(g,&cy)); wr32(g,GS_BASE+0xac1838,(u32)-1); NCHECK(!kh_route_camera_yaw(g,&cy));
+        /* the command menu: depth 1, the main list (Attack, -, Items, -) with the cursor on Items; then the Items list on top */
+        u64 L0=FCB+0x28, L2=FCB+0x128;
+        wr64(g,FCB+0x9a8,FCB+0xaf0); wr64(g,FCB+0xaf0,L0); wr32(g,L0,0); wr32(g,L0+0x10,4);
+        { static const u16 c0[]={1,104,3,104}; static const u8 s0[]={0,5,0,5}; for(int i=0;i<4;i++){ wr16(g,L0+0x14+12*(u64)i+2,c0[i]); wr8(g,L0+0x14+12*(u64)i+5,s0[i]); } }
+        wr32(g,L0+0x74,2); wr32(g,L0+0x78,3);
+        NCHECK(kh_route_command_menu(g,&cm)==1 && cm.rows==4 && cm.cursor==2 && cm.cmd_under==3 && cm.cmd[0]==1 && cm.state[1]==5);
+        NCHECK(EV(KR_COMMAND_DEPTH,1) && EV(KR_COMMAND_ROW,2) && EV(KR_COMMAND_ID,3) && EV(KR_COMMAND_HAS,1) && EV(KR_COMMAND_HAS,3) && !EV(KR_COMMAND_HAS,104) && !EV(KR_COMMAND_HAS,23));
+        NCHECK(kh_route_cursor(g,KR_COMMAND_ROW)==2 && kh_route_cursor_target(g,KR_COMMAND_ID,3)==2 && kh_route_cursor_target(g,KR_COMMAND_ID,1)==0 && kh_route_cursor_target(g,KR_COMMAND_ID,23)==-1 && kh_route_cursor_target(g,KR_COMMAND_ROW,1)==1);
+        wr32(g,L0+0x74,7); NCHECK(kh_route_command_menu(g,&cm) && cm.cursor==-1 && cm.cmd_under==-1 && !EV(KR_COMMAND_ID,3)); wr32(g,L0+0x74,2);
+        wr32(g,L2,5); wr32(g,L2+0x10,2); wr16(g,L2+0x14+2,23); wr8(g,L2+0x14+5,0); wr16(g,L2+0x20+2,21); wr8(g,L2+0x20+5,6); wr32(g,L2+0x74,1);
+        wr64(g,FCB+0x9a8,FCB+0xaf8); wr64(g,FCB+0xaf8,L2);
+        NCHECK(kh_route_command_menu(g,&cm)==2 && cm.type==5 && cm.cursor==1 && cm.cmd_under==21 && EV(KR_COMMAND_DEPTH,2) && !EV(KR_COMMAND_DEPTH,1) && EV(KR_COMMAND_HAS,23) && !EV(KR_COMMAND_HAS,21));
+        NCHECK(kh_route_cursor_target(g,KR_COMMAND_ID,23)==0);
+        wr64(g,FCB+0x9a8,FCB+0xaf0-8); NCHECK(!kh_route_command_menu(g,&cm) && EV(KR_COMMAND_DEPTH,0));                       /* not inside the stack */
+        wr64(g,FCB+0x9a8,FCB+0xaf3); NCHECK(!kh_route_command_menu(g,&cm));
+        wr64(g,FCB+0x9a8,FCB+0xaf0); wr64(g,FCB+0xae0,0); NCHECK(!kh_route_command_menu(g,&cm) && kh_route_cursor(g,KR_COMMAND_ROW)==-1); wr64(g,FCB+0xae0,obj);
+        /* menu-open, mission */
+        wr8(g,GS_BASE+0x9006b0,0); NCHECK(!EV(KR_MENU_OPEN,-1)); wr8(g,GS_BASE+0x9006b0,1); NCHECK(EV(KR_MENU_OPEN,-1)); wr8(g,GS_BASE+0x9006b0,0);
+        memset((void*)XL(g,GS_BASE+0x2a114a0ull),0,0x180); NCHECK(!EV(KR_MISSION,-1) && !kh_route_mission(g));
+        wr16(g,GS_BASE+0x2a114a0ull+5*0x40,5); NCHECK(EV(KR_MISSION,-1) && kh_route_mission(g)==GS_BASE+0x2a114a0ull+5*0x40);
+        wr16(g,GS_BASE+0x2a114a0ull+1*0x40,9); NCHECK(kh_route_mission(g)==GS_BASE+0x2a114a0ull+5*0x40);                  /* the highest one, as 0x3ad500 */
+        wr16(g,GS_BASE+0x2a114a0ull+5*0x40,0); NCHECK(kh_route_mission(g)==GS_BASE+0x2a114a0ull+0x40);
+        /* enemies: an object list player -> ZAKO -> BOSS; class records hold the vtables the class DB names */
+        { /* ids are made the way 0x4ad390 makes them, in a table of the test's own (the game's table is saved and restored) */
+          wr64(g,c_zako,GS_BASE+0x5d2d68); wr64(g,c_boss,GS_BASE+0x5c9c40); wr64(g,c_sora,GS_BASE+0x5cba28);
+          u32 id_z=t29_id(g,c_zako), id_b=t29_id(g,c_boss), id_s=t29_id(g,c_sora), id_e1=t29_id(g,e1), id_e2=t29_id(g,e2), id_e3=t29_id(g,e3);
+          wr64(g,GS_BASE+0x2a171c8,obj); wr32(g,obj,id_s); wr32(g,obj+0xa90,id_e1);
+          wr32(g,e1,id_z); WF(e1+0x670,100.0f); WF(e1+0x678,0.0f); wr32(g,e1+0xa90,id_e2);
+          wr32(g,e2,id_b); WF(e2+0x670,0.0f); WF(e2+0x678,50.0f); wr32(g,e2+0xa90,id_e3);
+          wr32(g,e3,id_s); WF(e3+0x670,1.0f); WF(e3+0x678,1.0f); wr32(g,e3+0xa90,0);
+          float nx=0,nz=0,nd=0;
+          NCHECK(kh_route_enemies(g,0,0,&nx,&nz,&nd)==2 && nx==0.0f && nz==50.0f && fabsf(nd-50.0f)<1e-4f);
+          NCHECK(kh_route_enemies(g,90,0,&nx,&nz,&nd)==2 && nx==100.0f && nz==0.0f);
+          NCHECK(EV(KR_ENEMIES_AT_MOST,2) && !EV(KR_ENEMIES_AT_MOST,1));
+          wr64(g,c_boss,GS_BASE+0x5c9c41); NCHECK(kh_route_enemies(g,0,0,NULL,NULL,NULL)==1 && EV(KR_ENEMIES_AT_MOST,1));     /* one byte off: not an enemy class */
+          wr64(g,GS_BASE+0x2a171c8,0); NCHECK(kh_route_enemies(g,0,0,NULL,NULL,NULL)==0 && EV(KR_ENEMIES_AT_MOST,0));
+          wr8(g,GS_BASE+0x717008,0xff); NCHECK(kh_route_enemies(g,0,0,NULL,NULL,NULL)==-1 && !EV(KR_ENEMIES_AT_MOST,0)); wr8(g,GS_BASE+0x717008,0x12); }
+        /* item conditions: the item handler's record, counted from the step's baseline */
+        { struct kh_item_obs sv_o, o; kh_mod_item_obs(&sv_o); u64 s0=sv_o.seq; KhRouteBase b={990,0,s0};
+          NCHECK(!kh_route_cond_eval(g,KR_ITEM_USES,1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b));
+          memset(&o,0,sizeof o); o.id=1; o.hp_call=1; o.hp_before=45; o.hp_after=21; o.mp_before=o.mp_after=120; kh_mod_item_obs_test_apply(&o);
+          NCHECK(kh_route_cond_eval(g,KR_ITEM_USES,1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_USES,2,1000,&b) && kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b));
+          b.items=kh_mod_item_obs(NULL); o.hp_after=60; kh_mod_item_obs_test_apply(&o); NCHECK(kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b));
+          b.items=kh_mod_item_obs(NULL); o.hp_after=45; kh_mod_item_obs_test_apply(&o); NCHECK(!kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b));   /* at the floor or the cap: no visible change */
+          b.items=kh_mod_item_obs(NULL); o.id=3; o.hp_call=0; o.mp_call=1; o.hp_after=10; o.mp_before=120; o.mp_after=0; kh_mod_item_obs_test_apply(&o);
+          NCHECK(kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b));                 /* an Ether: MP only (HP is not its business) */
+          KhRouteBase b2={990,0,kh_mod_item_obs(NULL)}; NCHECK(!kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b2) && !kh_route_cond_eval(g,KR_ITEM_USES,1,1000,&b2));   /* before the step: not counted */
+          /* review U35 routes n=5: several applications in one frame (0x3c4ab0: a Mega-Potion on each party member, one 0x3c4b80 call
+           * each).  A drain of the first target stays visible after a later target's application without a change, and a heal after
+           * it makes both conditions hold (before: only the last record was read, so the drain was lost) */
+          b.items=kh_mod_item_obs(NULL); memset(&o,0,sizeof o); o.id=5; o.hp_call=1; o.hp_before=45; o.hp_after=21; kh_mod_item_obs_test_apply(&o);   /* Sora: drained */
+          o.target=1; o.hp_before=o.hp_after=80; kh_mod_item_obs_test_apply(&o);                                                                     /* Donald: at his cap */
+          NCHECK(kh_route_cond_eval(g,KR_ITEM_USES,2,1000,&b) && kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b));
+          o.target=2; o.hp_before=30; o.hp_after=70; kh_mod_item_obs_test_apply(&o);                                                                  /* Goofy: healed */
+          NCHECK(kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b) && kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b));
+          b.items=kh_mod_item_obs(NULL); o.hp_before=o.hp_after=70; kh_mod_item_obs_test_apply(&o);                                                  /* a later step: neither */
+          NCHECK(!kh_route_cond_eval(g,KR_ITEM_DRAIN,-1,1000,&b) && !kh_route_cond_eval(g,KR_ITEM_HEAL,-1,1000,&b) && kh_route_cond_eval(g,KR_ITEM_USES,1,1000,&b));
+          kh_mod_item_obs_test_set(&sv_o); }
+        /* the map report prints one line with every measurement */
+        { FILE *f=kh_tmpfile(); if(f){ kh_route_map_report(g,f,"selftest"); rewind(f); char l[1024]=""; size_t nr=fread(l,1,sizeof l-1,f); l[nr]=0; fclose(f);
+            NCHECK(strstr(l,"kh: map report (selftest)") && strstr(l,"world 12 area 02") && strstr(l,"id table") && strstr(l,"id zone high-water") && strstr(l,"far zone") && strstr(l,"RSS") && strstr(l,"files opened") && strstr(l,"threads created")); }
+          else kh_selftest_not_run("input route N29","map report into a temp file",1); }
+#undef EV
+#undef WF
+        for(size_t i=0;i<sizeof R/sizeof *R;i++){ memcpy((void*)XL(g,GS_BASE+R[i].a),sv[i],R[i].n); free(sv[i]); }
+        ga_free(obj); ga_free(e1); ga_free(e2); ga_free(e3); ga_free(c_zako); ga_free(c_boss); ga_free(c_sora);
+        kh_route_state_test_reset();
+    }
+    if(sv_env) setenv("KHNMC_ROUTE_DIFFICULTY",sv_envv,1);
+    kh_input_load(g,getenv("KHNMC_INPUT_SCRIPT"));
+    fprintf(stderr,"kh: input route N29 selftest: %d checks, %d failures\n",checks,fails);
+#undef NCHECK
+    return fails;
+}
+
+/* ---- task 30: selftest of @fight and of the programs reader ------------------------------------------------------------------------
+ * Part 1 drives route_tick with the task 29 stand-ins (a simulated player who walks 10 units per frame along camera yaw + the stick's
+ * angle, one enemy standing still); Part 2 runs the real programs reader on a synthetic place block. */
+static int t30_pcur(KCtx *g,int kind){ (void)g; return kind==KR_PAUSE_ID?t29_cursor:-1; }
+static int t30_ptgt(KCtx *g,int kind,int arg){ (void)g; if(kind!=KR_PAUSE_ID) return arg; for(int i=0;i<t29_nrows;i++) if(t29_rows[i]==arg) return i; return -1; }
+/* @skip's stand-in game: a chain of t30_events events; START (new press) opens the pause screen (rows t30_rows, cursor 0) when an
+ * event plays, DPAD moves its cursor, A closes it: on the skip row (id 5) the event ends, on another row it plays on.  The area
+ * condition `area 7` comes when the last event ended. */
+static int t30_events, t30_up, t30_nrows, t30_both, t30_start_in_menu, t30_a_on_continue; static u16 t30_rows[4]={6,5}, t30_prev;
+static int t30_pause(KCtx *g,KhPauseMenu *o){ (void)g; memset(o,0,sizeof *o); o->cursor=-1; if(!t30_up) return 0; o->rows=t30_nrows; for(int i=0;i<t30_nrows;i++) o->id[i]=t30_rows[i]; o->cursor=t29_cursor; return 1; }
+static void t30_skip_run(KCtx *g,u64 n0,u64 n1){
+    for(u64 n=n0;n<=n1;n++){ route_tick(g,n); u16 b=route_pad.buttons, e=b&~t30_prev; t30_prev=b;
+        if(b&&(b&(b-1))) t30_both++;
+        if((e&0x10)){ if(t30_up) t30_start_in_menu++; else if(t30_events>0){ t30_up=1; t29_cursor=0; } }
+        else if(t30_up && (e&3)){ t29_cursor+=(e&2)?1:-1; if(t29_cursor<0) t29_cursor=0; if(t29_cursor>=t30_nrows) t29_cursor=t30_nrows-1; }
+        else if(t30_up && (e&0x1000)){ t30_up=0; if(t30_rows[t29_cursor]==5) t30_events--; else t30_a_on_continue++; }
+        t_val[KR_AREA]=t30_events==0?7:0; } }
+/* @talk's stand-in: a dialogue of t30_pages pages; a message waits t30_open frames after the step starts and again 2 frames after
+ * every new A press, until the last page is answered; `not message` is the end condition */
+static int t30_pages, t30_wait_at, t30_a_without_msg; static u16 t30_tprev;
+static void t30_talk_run(KCtx *g,u64 n0,u64 n1){
+    for(u64 n=n0;n<=n1;n++){ route_tick(g,n); u16 b=route_pad.buttons, e=b&~t30_tprev; t30_tprev=b;
+        if(e&0x1000){ if(!t_val[KR_MESSAGE]) t30_a_without_msg++; else { t_val[KR_MESSAGE]=0; if(--t30_pages>0) t30_wait_at=(int)n+3; else t30_wait_at=-1; } }
+        if(t30_wait_at>=0 && (int)n>=t30_wait_at && t30_pages>0){ t_val[KR_MESSAGE]=1; t30_wait_at=-1; } } }
+static u64 t30_talk_ticks; static void t30_talk_body(void){ kh_input_load(t_g,t_child_path); t30_talk_run(t_g,1,t30_talk_ticks); _exit(0); }
+static u64 t30_skip_ticks; static void t30_skip_body(void){ kh_input_load(t_g,t_child_path); t30_skip_run(t_g,1,t30_skip_ticks); _exit(0); }
+static u64 t30_ticks; static void t30_body(void){ kh_input_load(t_g,t_child_path); t29_run(t_g,1,t30_ticks,t29_ex,t29_ez); _exit(0); }
+/* walk toward the enemy, get knocked back to the start at tick 30, walk again: a new approach, not a stall */
+static void t30_knock_body(void){ kh_input_load(t_g,t_child_path); t29_run(t_g,1,30,t29_ex,t29_ez); t29_x=0; t29_z=0; t29_run(t_g,31,90,t29_ex,t29_ez);
+    _exit(hypotf(t29_x-t29_ex,t29_z-t29_ez)<=100.0f ? 0 : 7); }
+int kh_input_route30_selftest(KCtx *g){
+    int checks=0,fails=0; t_g=g;
+#define PCHECK(c) do{ checks++; if(!(c)){ fails++; fprintf(stderr,"input route P30 selftest FAIL: %s (line %d)\n",#c,__LINE__); } }while(0)
+    int (*sv_cond)(KCtx *,int,int,u64,const KhRouteBase *)=cond_fn; int (*sv_cur)(KCtx *,int)=cursor_fn; int (*sv_tgt)(KCtx *,int,int)=target_fn;
+    int (*sv_pos)(KCtx *,float *,float *,float *,float *)=pos_fn; int (*sv_yaw)(KCtx *,float *)=yaw_fn; int (*sv_en)(KCtx *,float,float,float *,float *,float *)=enemy_fn;
+    char *sv_env=getenv("KHNMC_ROUTE_DIFFICULTY"); char sv_envv[16]=""; if(sv_env) snprintf(sv_envv,sizeof sv_envv,"%s",sv_env); unsetenv("KHNMC_ROUTE_DIFFICULTY");
+    cond_fn=t_cond; cursor_fn=t29_cur; target_fn=t29_target; pos_fn=t29_pos; yaw_fn=t29_yaw; enemy_fn=t29_enemy;
+    memset(t_val,0,sizeof t_val); t29_step=0; t29_frozen=0; t29_pos_ok=t29_cam_ok=1;
+    /* 1. parse: defaults, options, a relative press after it */
+    PCHECK(t_load(g,"@fight object B_EX370 until not mission\n") && steps[0].to_object && !strcmp(steps[0].obj_name,"B_EX370"));
+    PCHECK(t_load(g,"@fight until not mission\n") && nsteps==1 && steps[0].type==ST_FIGHT && steps[0].has_until && steps[0].c.kind==KR_MISSION && steps[0].c.neg &&
+           steps[0].radius==150.0f && steps[0].every==20 && steps[0].hold==3 && steps[0].stall==600 && steps[0].timeout==3600);
+    PCHECK(t_load(g,"@fight until enemies-at-most 0 radius 80 every 10 hold 2 stall 300 timeout 5000\n+1 +2 B\n") && nsteps==1 && steps[0].c.kind==KR_ENEMIES_AT_MOST && steps[0].c.arg==0 &&
+           !steps[0].c.neg && steps[0].radius==80.0f && steps[0].every==10 && steps[0].hold==2 && steps[0].stall==300 && steps[0].timeout==5000 && steps[0].nrel==1);
+    /* the place conditions: numbers in decimal or 0x hex (the area data's program ids are written in hex) */
+    PCHECK(t_load(g,"@wait pause-menu\n@expect pause-id 5\n@wait pause-has 6\n") && nsteps==3 && steps[0].c.kind==KR_PAUSE_MENU && steps[1].c.kind==KR_PAUSE_ID && steps[1].c.arg==5 && steps[2].c.kind==KR_PAUSE_HAS);
+    PCHECK(t_load(g,"@wait btl-program 0x1301\n@wait map-program 4864\n@wait evt-program 0x41\n@expect door 52\n") && nsteps==4 && steps[0].c.kind==KR_BTL_PROGRAM && steps[0].c.arg==0x1301 &&
+           steps[1].c.kind==KR_MAP_PROGRAM && steps[1].c.arg==0x1300 && steps[2].c.kind==KR_EVT_PROGRAM && steps[2].c.arg==0x41 && steps[3].c.kind==KR_DOOR && steps[3].c.arg==52);
+    /* 2. walk to the enemy (every stick frame on the bearing), stop within the radius, attack there (A for `hold` of every `every`
+     *    frames, never together with the stick), and when `until` holds: one released frame, then the step's relative press */
+    { t29_x=0; t29_z=0; t29_cam=0.4f; t29_enemies=1; t29_ex=0; t29_ez=400; t29_maxdev=0;
+      PCHECK(t_load(g,"@fight until area 7 radius 100 every 20 hold 3 stall 100\n+1 +1 B\n"));
+      u16 bt[300]; s16 sx[300]; int both=0, edges=0, longest=0, run=0, stick_in_reach=0, a_far=0;
+      for(u64 n=1;n<=200;n++){ float d=hypotf(t29_x-t29_ex,t29_z-t29_ez);                      /* where he stands when the tick decides the pad */
+          t29_run(g,n,n,t29_ex,t29_ez); bt[n-1]=route_pad.buttons; sx[n-1]=(s16)(route_pad.lx|route_pad.ly);
+          if(bt[n-1]&&sx[n-1]) both++;
+          if(bt[n-1]==0x1000){ if(n==1||bt[n-2]!=0x1000) edges++; run++; if(run>longest) longest=run; } else run=0;
+          if(sx[n-1] && d<=100.0f) stick_in_reach++;
+          if(bt[n-1] && d>100.0f) a_far++; }
+      float d=hypotf(t29_x-t29_ex,t29_z-t29_ez);
+      PCHECK(!steps[0].met && d<=100.0f && d>=100.0f-10.0f && t29_maxdev<0.001f);          /* walked on the bearing and stopped at the edge of reach */
+      PCHECK(both==0 && stick_in_reach==0 && a_far==0 && longest==3 && edges>=6 && edges<=9 && (u64)edges==fight_presses);   /* attacks only in reach */
+      int last_pressed=bt[199]||sx[199];
+      t_val[KR_AREA]=7; t29_run(g,201,201,0,0); PCHECK(steps[0].met==201 && route_pad.lx==0 && route_pad.ly==0 && route_pad.buttons==(last_pressed?0:0x2000));   /* +1 B: the next frame, or one later after a pressed frame */
+      t29_run(g,202,202,0,0); PCHECK(route_pad.buttons==(last_pressed?0x2000:0));
+      t_val[KR_AREA]=0; }
+    /* the attack pattern counts from the step's start: met while A was held -> the anchor keeps a released frame before the B press */
+    { t29_x=0; t29_z=0; t29_cam=0; t29_enemies=1; t29_ex=0; t29_ez=50;
+      PCHECK(t_load(g,"@fight until area 7 radius 100 every 20 hold 3\n+1 +1 B\n"));
+      t29_run(g,1,1,0,50); PCHECK(route_pad.buttons==0x1000);                                /* tick 1 computes counter 1: (1-1)%20 = 0 < 3: A */
+      t_val[KR_AREA]=7; t29_run(g,2,2,0,50); PCHECK(steps[0].met==2 && route_pad.buttons==0);   /* the frame after a pressed one is released */
+      t29_run(g,3,3,0,50); PCHECK(route_pad.buttons==0x2000); t_val[KR_AREA]=0; }
+    /* no enemy: he stands (no stick, no A), and waiting for the next wave is not a stall */
+    { t29_x=0; t29_z=0; t29_enemies=0; PCHECK(t_load(g,"@fight until area 7 stall 30\n"));
+      int any=0; for(u64 n=1;n<=20;n++){ t29_run(g,n,n,0,0); if(route_pad.buttons||route_pad.lx||route_pad.ly) any++; }
+      PCHECK(any==0 && !steps[0].met && t29_x==0 && t29_z==0); }
+    /* the pause screen: @select pause-id moves its cursor by DPAD to the row with that id (5 = skip the event), then A */
+    { cursor_fn=t30_pcur; target_fn=t30_ptgt; t29_rows[0]=6; t29_rows[1]=5; t29_nrows=2; t29_cursor=0; t29_step=1;
+      PCHECK(t_load(g,"@select pause-id 5 timeout 100\n+1 +2 A\n") && nsteps==1 && steps[0].type==ST_SELECT && steps[0].c.kind==KR_PAUSE_ID && steps[0].c.arg==5);
+      u16 bp[60]; for(u64 n=1;n<=40;n++){ t29_run(g,n,n,0,0); bp[n-1]=route_pad.buttons; }
+      int downs=0,ups=0,a=0; for(int i=0;i<40;i++){ if((bp[i]&2)&&(i==0||!(bp[i-1]&2))) downs++; if((bp[i]&1)&&(i==0||!(bp[i-1]&1))) ups++; if(bp[i]==0x1000) a++; }
+      PCHECK(t29_cursor==1 && downs==1 && ups==0 && a==2 && route_done);
+      t29_cursor=1; PCHECK(t_load(g,"@select pause-id 6 timeout 100\n")); t29_run(g,1,40,0,0); PCHECK(t29_cursor==0 && steps[0].met>0);
+      t29_step=0; cursor_fn=t29_cur; target_fn=t29_target; }
+    /* @skip: three events skipped through the pause screen: START opens it, DPAD_DOWN to the skip row, A; never two buttons at once,
+     * no START while the screen is up, never A on "continue"; then `until` holds and a released frame comes before the next press */
+    { int (*sv_pause)(KCtx *,KhPauseMenu *)=pause_fn; pause_fn=t30_pause; t30_events=3; t30_up=0; t30_nrows=2; t30_rows[0]=6; t30_rows[1]=5; t30_both=t30_start_in_menu=t30_a_on_continue=0; t30_prev=0; t_val[KR_AREA]=0;
+      PCHECK(t_load(g,"@skip until area 7 timeout 1000\n+1 +1 B\n") && nsteps==1 && steps[0].type==ST_SKIP && steps[0].c.kind==KR_AREA && steps[0].c.arg==7 && steps[0].every==30 && steps[0].hold==2);
+      u64 n=1; for(;n<=400 && !steps[0].met;n++) t30_skip_run(g,n,n);
+      PCHECK(steps[0].met>0 && t30_events==0 && skip_starts==3 && skip_skips==3 && skip_moves==3 && t30_both==0 && t30_start_in_menu==0 && t30_a_on_continue==0);
+      u16 last=t30_prev; t30_skip_run(g,n,n); PCHECK(route_pad.buttons==(last?0:0x2000)); t30_skip_run(g,n+1,n+1); PCHECK(route_pad.buttons==(last?0x2000:0));
+      /* the same with an odd period (decisions on both parities of the frame counter) */
+      t30_events=2; t30_up=0; t29_cursor=0; t30_both=t30_start_in_menu=t30_a_on_continue=0; t30_prev=0; t_val[KR_AREA]=0;
+      PCHECK(t_load(g,"@skip until area 7 every 9 hold 2 timeout 1000\n")); for(n=1;n<=300 && !steps[0].met;n++) t30_skip_run(g,n,n);
+      PCHECK(steps[0].met>0 && skip_starts==2 && skip_skips==2 && t30_start_in_menu==0 && t30_a_on_continue==0 && t30_both==0);
+      PCHECK(t_load(g,"@skip until area 7 every 10 hold 3 timeout 50\n") && steps[0].every==10 && steps[0].hold==3 && steps[0].timeout==50);
+      t_val[KR_AREA]=7; t30_skip_run(g,1,1); PCHECK(steps[0].met==1 && route_pad.buttons==0); t_val[KR_AREA]=0;   /* nothing to skip: met at once, nothing pressed */
+      pause_fn=sv_pause; }
+    /* @talk: five pages, each answered with one new A press; the step ends only when `not message` held `stable` frames in a row,
+     * so the one-frame gaps between pages do not end it; no A while no message waits */
+    { memset(t_val,0,sizeof t_val); t30_pages=5; t30_wait_at=10; t30_a_without_msg=0; t30_tprev=0;
+      PCHECK(t_load(g,"@talk until not message stable 30 timeout 2000\n+1 +1 B\n") && nsteps==1 && steps[0].type==ST_TALK && steps[0].c.kind==KR_MESSAGE && steps[0].c.neg &&
+             steps[0].stable==30 && steps[0].every==20 && steps[0].hold==2);
+      u64 n=1; for(;n<=600 && !steps[0].met;n++) t30_talk_run(g,n,n);
+      PCHECK(steps[0].met>0 && t30_pages==0 && talk_presses==5 && t30_a_without_msg==0);
+      PCHECK(steps[0].met>=10+4*20+30);                                                      /* not before 30 quiet frames after the last page */
+      PCHECK(t_load(g,"@talk until area 3 every 10 hold 3 stable 5 timeout 99\n") && steps[0].every==10 && steps[0].hold==3 && steps[0].stable==5 && steps[0].timeout==99);
+      memset(t_val,0,sizeof t_val); }
+    /* 3. named fatals and load errors in a child */
+    if(kh_fork_ok()){
+        char o[16384];
+        t29_x=0; t29_z=0; t29_cam=0; t29_enemies=0; t_fatal_txt="@fight until area 7 stall 30 timeout 5000\n"; t30_ticks=100;
+        PCHECK(t_child(t30_body,o,sizeof o)==0);                                                /* 100 frames without an enemy: no stall */
+        t29_x=0; t29_z=0; t29_cam=0; t29_enemies=1; t29_ex=0; t29_ez=400; t_fatal_txt="@fight until area 7 radius 100 stall 20\n";
+        PCHECK(t_child(t30_knock_body,o,sizeof o)==0);                                          /* knocked back from about 130 to 400: walks again, no stall */
+        t29_enemies=1; t29_ex=3000; t29_ez=0; t29_frozen=1; t_fatal_txt="@fight until area 7 stall 30\n"; t30_ticks=200;
+        PCHECK(t_child(t30_body,o,sizeof o)==3 && strstr(o,"route-goto-stalled:") && strstr(o,"`@fight until area 7 stall 30`") && strstr(o,"no progress toward the nearest enemy (3000, 0) for 30 game frames") && strstr(o,"1 enemies"));
+        t29_frozen=0; t29_ex=0; t29_ez=50; t_fatal_txt="@fight until area 7 timeout 40\n"; t30_ticks=200;
+        PCHECK(t_child(t30_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"the fight's end (the current area id is N) did not come within 40 game frames") && strstr(o,"1 enemies at the last look, 3 attacks pressed"));   /* counters 1, 21 and 41 (the press of the tick that times out) */
+        t29_enemies=0;
+        cursor_fn=t30_pcur; target_fn=t30_ptgt; t29_rows[0]=6; t29_rows[1]=5; t29_nrows=2; t29_cursor=0; t_fatal_txt="@select pause-id 9 timeout 30\n"; t30_ticks=100;
+        PCHECK(t_child(t30_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"the pause screen's cursor did not reach the row with id 9 within 30 game frames; that row is -1"));
+        cursor_fn=t29_cur; target_fn=t29_target;
+        { int (*sv_pause)(KCtx *,KhPauseMenu *)=pause_fn; pause_fn=t30_pause;
+          t30_events=2; t30_up=0; t30_nrows=1; t30_rows[0]=6; t30_prev=0; t_val[KR_AREA]=0; t_fatal_txt="@skip until area 7 timeout 500\n"; t30_skip_ticks=200;
+          PCHECK(t_child(t30_skip_body,o,sizeof o)==3 && strstr(o,"route-skip-no-skip-row:") && strstr(o,"the pause screen is up without a row to skip an event (id 5); its rows: 6"));
+          t30_events=0; t30_rows[0]=6; t30_rows[1]=5; t30_nrows=2; t_val[KR_AREA]=0; t_fatal_txt="@skip until area 8 timeout 70\n"; t30_skip_ticks=200;   /* no event plays: START opens nothing */
+          PCHECK(t_child(t30_skip_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"the end of the events (the current area id is N) did not come within 70 game frames; START pressed 3 times, \"skip\" chosen 0 times"));
+          pause_fn=sv_pause; }
+        memset(t_val,0,sizeof t_val); t30_pages=1000; t30_wait_at=1; t30_tprev=0; t_fatal_txt="@talk until not message timeout 80\n"; t30_talk_ticks=200;
+        PCHECK(t_child(t30_talk_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"the end of the dialogue (NOT: a field message window waits for a button for 30 game frames in a row) did not come within 80 game frames; A pressed 4 times; a message waits now"));
+        memset(t_val,0,sizeof t_val);
+        static const struct { const char *txt, *msg; } bad[]={
+            {"@fight\n","line 1: @fight needs `until COND`"}, {"@fight until\n","line 1: a condition is missing"}, {"@fight until area 1 radius\n","line 1: @fight: radius, every, hold, stall and timeout take a number"},
+            {"@fight until area 1 hold 5 every 5\n","line 1: @fight: hold must be shorter than every"}, {"@fight until area 1 speed 2\n","line 1: unknown option for @fight"},
+            {"@fight until area 1 until area 2\n","line 1: @fight: one `until` only"}, {"@fight radius 50\n","line 1: @fight needs `until COND`"},
+            {"@wait btl-program 0x10000\n","line 1: the condition's number is out of range"}, {"@wait door 0x1g\n","line 1: the condition's number is out of range"},
+            {"@wait evt-program 0x\n","line 1: the condition's number is out of range"},
+            {"@skip\n","line 1: @skip until COND"}, {"@skip area 7\n","line 1: @skip until COND"}, {"@skip until area 7 every\n","line 1: @skip: every, hold and timeout take a number"},
+            {"@skip until area 7 speed 3\n","line 1: unknown option for @skip"},
+            {"@talk\n","line 1: @talk until COND"}, {"@talk until not message stable\n","line 1: @talk: every, hold, stable and timeout take a number"},
+            {"@talk until not message hold 4 every 4\n","line 1: @talk: hold must be shorter than every"}, {"@talk until not message wait 3\n","line 1: unknown option for @talk"},
+        };
+        for(size_t i=0;i<sizeof bad/sizeof *bad;i++){ t_fatal_txt=bad[i].txt; t30_ticks=1;
+            int st=t_child(t30_body,o,sizeof o); PCHECK(st==3 && strstr(o,"scripted XInput: ") && strstr(o,bad[i].msg)); if(st!=3||!strstr(o,bad[i].msg)) fprintf(stderr,"  case %zu: status %d: %.300s\n",i,st,o); }
+    } else kh_selftest_not_run("input route P30","@fight / @select pause-id / @skip / @talk fatals, stall-free waiting and load errors (in a child)",26);
+    kh_input_load(g,NULL);
+    cond_fn=sv_cond; cursor_fn=sv_cur; target_fn=sv_tgt; pos_fn=sv_pos; yaw_fn=sv_yaw; enemy_fn=sv_en;
+    /* Part 2: the programs reader on a synthetic place block (0x152be0's layout), and the map report line */
+    { u8 sv[12]; memcpy(sv,(void*)XL(g,GS_BASE+0x717008ull),12); int door=-1,mp=-1,bp=-1,ep=-1;
+      wr8(g,GS_BASE+0x717008,0x12); wr8(g,GS_BASE+0x717009,3); wr8(g,GS_BASE+0x71700a,1); wr8(g,GS_BASE+0x71700b,0x77);
+      wr16(g,GS_BASE+0x71700c,0x1300); wr16(g,GS_BASE+0x71700e,0x1301); wr16(g,GS_BASE+0x717010,0x41);
+      PCHECK(kh_route_programs(g,&door,&mp,&bp,&ep) && door==1 && mp==0x1300 && bp==0x1301 && ep==0x41);
+      { KhRouteBase rb={0,0,kh_mod_item_obs(NULL)};
+        PCHECK(kh_route_cond_eval(g,KR_DOOR,1,10,&rb) && !kh_route_cond_eval(g,KR_DOOR,0,10,&rb) && kh_route_cond_eval(g,KR_MAP_PROGRAM,0x1300,10,&rb) && !kh_route_cond_eval(g,KR_MAP_PROGRAM,0x1301,10,&rb) &&
+               kh_route_cond_eval(g,KR_BTL_PROGRAM,0x1301,10,&rb) && !kh_route_cond_eval(g,KR_BTL_PROGRAM,0x1300,10,&rb) && kh_route_cond_eval(g,KR_EVT_PROGRAM,0x41,10,&rb) && !kh_route_cond_eval(g,KR_EVT_PROGRAM,0x1301,10,&rb));
+        wr8(g,GS_BASE+0x717008,0xff); PCHECK(!kh_route_cond_eval(g,KR_DOOR,1,10,&rb) && !kh_route_cond_eval(g,KR_BTL_PROGRAM,0x1301,10,&rb)); wr8(g,GS_BASE+0x717008,0x12); }
+      { FILE *f=kh_tmpfile(); if(f){ kh_route_map_report(g,f,"selftest"); rewind(f); char l[2048]=""; size_t nr=fread(l,1,sizeof l-1,f); l[nr]=0; fclose(f);
+          PCHECK(strstr(l,"world 12 area 03 (door 1, programs map 0x1300 btl 0x1301 evt 0x41)") && strstr(l,"far zone")); }
+        else kh_selftest_not_run("input route P30","map report into a temp file",1); }
+      wr8(g,GS_BASE+0x717008,0xff); door=mp=bp=ep=-7; PCHECK(!kh_route_programs(g,&door,&mp,&bp,&ep) && door==-7 && mp==-7);
+      memcpy((void*)XL(g,GS_BASE+0x717008ull),sv,12); }
+    /* the pause screen's readers on synthetic memory: MENU::isRunning, the menu id 50, the cursor and row-id pointers */
+    { u8 run0=rd8(g,GS_BASE+0x9006b0); u32 id0=rd32(g,GS_BASE+0x900724); u64 cp0=rd64(g,GS_BASE+0xbef528), ip0=rd64(g,GS_BASE+0xbef538);
+      u64 cw=ga_calloc(1,16), ids=ga_calloc(1,32); KhPauseMenu pm; KhRouteBase rb={0,0,kh_mod_item_obs(NULL)};
+      for(int i=0;i<12;i++) wr16(g,ids+2*(u64)i,0xffff);
+      wr8(g,GS_BASE+0x9006b0,1); wr32(g,GS_BASE+0x900724,50); wr64(g,GS_BASE+0xbef528,cw); wr64(g,GS_BASE+0xbef538,ids);
+      PCHECK(!kh_route_pause_menu(g,&pm) && !kh_route_cond_eval(g,KR_PAUSE_MENU,-1,10,&rb));                                /* opened, rows not filled yet */
+      wr16(g,ids,6); wr16(g,ids+2,5); wr16(g,cw,1);
+      PCHECK(kh_route_pause_menu(g,&pm) && pm.rows==2 && pm.cursor==1 && pm.id[0]==6 && pm.id[1]==5);
+      PCHECK(kh_route_cond_eval(g,KR_PAUSE_MENU,-1,10,&rb) && kh_route_cond_eval(g,KR_PAUSE_ID,5,10,&rb) && !kh_route_cond_eval(g,KR_PAUSE_ID,6,10,&rb) &&
+             kh_route_cond_eval(g,KR_PAUSE_HAS,6,10,&rb) && kh_route_cond_eval(g,KR_PAUSE_HAS,5,10,&rb) && !kh_route_cond_eval(g,KR_PAUSE_HAS,7,10,&rb));
+      PCHECK(kh_route_cursor(g,KR_PAUSE_ID)==1 && kh_route_cursor_target(g,KR_PAUSE_ID,6)==0 && kh_route_cursor_target(g,KR_PAUSE_ID,5)==1 && kh_route_cursor_target(g,KR_PAUSE_ID,7)==-1);
+      wr16(g,cw,2); PCHECK(kh_route_pause_menu(g,&pm) && pm.cursor==-1 && !kh_route_cond_eval(g,KR_PAUSE_ID,5,10,&rb)); wr16(g,cw,1);   /* cursor past the last row */
+      wr32(g,GS_BASE+0x900724,0); PCHECK(!kh_route_pause_menu(g,&pm) && kh_route_cursor(g,KR_PAUSE_ID)==-1); wr32(g,GS_BASE+0x900724,50);   /* another menu (0 = the camp menu) */
+      wr8(g,GS_BASE+0x9006b0,0); PCHECK(!kh_route_pause_menu(g,&pm)); wr8(g,GS_BASE+0x9006b0,1);
+      wr64(g,GS_BASE+0xbef538,0); PCHECK(!kh_route_pause_menu(g,&pm) && kh_route_cursor_target(g,KR_PAUSE_ID,5)==-1);
+      wr8(g,GS_BASE+0x9006b0,run0); wr32(g,GS_BASE+0x900724,id0); wr64(g,GS_BASE+0xbef528,cp0); wr64(g,GS_BASE+0xbef538,ip0); ga_free(cw); ga_free(ids); }
+    if(sv_env) setenv("KHNMC_ROUTE_DIFFICULTY",sv_envv,1);
+    kh_input_load(g,getenv("KHNMC_INPUT_SCRIPT"));
+    fprintf(stderr,"kh: input route P30 selftest: %d checks, %d failures\n",checks,fails);
+#undef PCHECK
+    return fails;
+}
+
+/* ---- task 31: selftest of @react, @goto object, @press ... held, @if-difficulty, the pages @skip / @fight answer, and of the readers
+ * of runtime/route_objective.c (messages, the mission's objective and counters, the reaction command, objects by name, the lock-on,
+ * message windows, the camp menu's page and gate, the item slots) --------------------------------------------------------------------
+ * Part 1 drives route_tick with stand-ins (as tasks 27..30 do); Part 2 runs the REAL readers on synthetic game memory: every global
+ * they read is saved, written, checked and restored.  The three message texts are the game's own bytes (msg/us/eh.bar ids 0x3f56 =
+ * 0x3f59 and 0x3f5c, msg/us/tt.bar id 0x4307): what EH03_INTRO1, EH03_INTRO2 and TT07_MS103 tell the player. */
+static KhReaction t31_rc; static char t31_rc_name[40], t31_obj_name[40]; static float t31_ox, t31_oz; static int t31_obj_n, t31_guide, t31_choice=-1;
+static int t31_react(KCtx *g,KhReaction *o){ (void)g; *o=t31_rc; return o->usable; }
+static int t31_rname(KCtx *g,const KhReaction *r,char *out,size_t cap){ (void)g; (void)r; snprintf(out,cap,"%s",t31_rc_name); return t31_rc_name[0]!=0; }
+/* an object by name: standing at (t31_ox, t31_oz), or a guide who keeps 300 units between himself and the player (he moves on north) */
+static int t31_object(KCtx *g,const char *name,float px,float pz,float *nx,float *nz,float *nd){ (void)g;
+    if(strcmp(name,t31_obj_name) || t31_obj_n<=0) return 0;
+    if(t31_guide && hypotf(t31_ox-px,t31_oz-pz)<300.0f){ t31_ox=px; t31_oz=pz+300.0f; }
+    *nx=t31_ox; *nz=t31_oz; *nd=hypotf(t31_ox-px,t31_oz-pz); return t31_obj_n; }
+static int t31_cur(KCtx *g,int kind){ (void)g; return kind==KR_MESSAGE_CHOICE?t31_choice:-1; }
+static int t31_tgt(KCtx *g,int kind,int arg){ (void)g; return kind==KR_MESSAGE_CHOICE ? (t31_choice>=0&&arg<t29_nrows?arg:-1) : arg; }
+/* the review's checks: an item application recorded at tick t31_obs_at (the REAL condition reader sees it), and the hold's time-out */
+void kh_phase_test_set_initial_first(int state,long long present);
+static struct kh_item_obs t31_obs; static long long t31_obs_at=-1;
+static void t31_item_body(void){ kh_input_load(t_g,t_child_path);
+    for(u64 n=1;n<=60;n++){ if((long long)n==t31_obs_at){ struct kh_item_obs ob=t31_obs; ob.game_frame=n; kh_mod_item_obs_test_apply(&ob); } route_tick(t_g,n); }
+    _exit(route_done?0:5); }
+static void t31_hold_body(void){ kh_input_load(t_g,t_child_path); hold_check(t_g,263); fprintf(stderr,"present 263 polled\n"); hold_check(t_g,264); fprintf(stderr,"present 264 polled\n");
+    hold_check(t_g,100000); fprintf(stderr,"present 100000 polled\n"); _exit(0); }
+static u64 t31_ticks; static void t31_body(void){ kh_input_load(t_g,t_child_path); t29_run(t_g,1,t31_ticks,t31_ox,t31_oz); _exit(0); }
+/* review of task 31: what the game's reaction entry is in the frame the first Y press lands in (the handler picks it again then) */
+static KhReaction t31_land; static char t31_land_name[40];
+static void t31_land_body(void){ kh_input_load(t_g,t_child_path); int landed=0;
+    for(u64 n=1;n<=60;n++){ route_tick(t_g,n); if(!landed && route_pad.buttons==0x8000){ landed=1; t31_rc=t31_land; snprintf(t31_rc_name,sizeof t31_rc_name,"%s",t31_land_name); } }
+    _exit(landed?0:6); }
+static void t31_guide_body(void){ kh_input_load(t_g,t_child_path); t29_run(t_g,1,t31_ticks,t31_ox,t31_oz); _exit(t29_z>1500.0f?0:7); }
+static const u8 t31_m_heartless[]={0x31,0x9e,0x9f,0x9e,0x9a,0xad,0x01,0xad,0xa1,0x9e,0x01,0x35,0x9e,0x9a,0xab,0xad,0xa5,0x9e,0xac,0xac,0x48,0x00};
+static const u8 t31_m_man[]={0x31,0x9e,0x9f,0x9e,0x9a,0xad,0x01,0xad,0xa1,0x9e,0x01,0x3a,0xb2,0xac,0xad,0x9e,0xab,0xa2,0xa8,0xae,0xac,0x01,0x3a,0x9a,0xa7,0x48,0x00};
+static const u8 t31_m_shop[]={0x2e,0xa9,0xa9,0xab,0xa8,0x9a,0x9c,0xa1,0x01,0xad,0xa1,0x9e,0x01,0x2e,0x9c,0x9c,0x9e,0xac,0xac,0xa8,0xab,0xb2,0x01,0x40,0xa1,0xa8,0xa9,0x01,0x9a,0xa7,0x9d,0x02,0xad,0xa1,0x9e,0x01,0xed,0x41,0x9a,0xa5,0xa4,0xed,0x01,0xab,0x9e,0x9a,0x9c,0xad,0xa2,0xa8,0xa7,0x01,0x9c,0xa8,0xa6,0xa6,0x9a,0xa7,0x9d,0x01,0xb0,0xa2,0xa5,0xa5,0x01,0x9a,0xa9,0xa9,0x9e,0x9a,0xab,0x4f,0x02,0x3d,0xab,0x9e,0xac,0xac,0x01,0x09,0xdf,0x01,0xad,0xa8,0x01,0xad,0x9a,0xa5,0xa4,0x01,0xad,0xa8,0x01,0xad,0xa1,0x9e,0x01,0x40,0xa1,0xa8,0xa9,0x01,0xa8,0xb0,0xa7,0x9e,0xab,0x4f,0x02,0x07,0x00,0xf0,0xf0,0x80,0x41,0x9a,0xa5,0xa4,0x01,0xad,0xa8,0x01,0xad,0xa1,0x9e,0x01,0x2e,0x9c,0x9c,0x9e,0xac,0xac,0xa8,0xab,0xb2,0x01,0x40,0xa1,0xa8,0xa9,0x01,0xa8,0xb0,0xa7,0x9e,0xab,0x4f,0x03,0x00};
+#define T31_SHOP_TEXT "Approach the Accessory Shop and the \"Talk\" reaction command will appear. Press (icon 0xdf) to talk to the Shop owner. <<Talk to the Accessory Shop owner.>>"
+int kh_input_route31_selftest(KCtx *g){
+    int checks=0,fails=0; t_g=g;
+#define QCHECK(c) do{ checks++; if(!(c)){ fails++; fprintf(stderr,"input route Q31 selftest FAIL: %s (line %d)\n",#c,__LINE__); } }while(0)
+    int (*sv_cond)(KCtx *,int,int,u64,const KhRouteBase *)=cond_fn; int (*sv_cur)(KCtx *,int)=cursor_fn; int (*sv_tgt)(KCtx *,int,int)=target_fn;
+    int (*sv_pos)(KCtx *,float *,float *,float *,float *)=pos_fn; int (*sv_yaw)(KCtx *,float *)=yaw_fn; int (*sv_en)(KCtx *,float,float,float *,float *,float *)=enemy_fn;
+    int (*sv_obj)(KCtx *,const char *,float,float,float *,float *,float *)=object_fn; int (*sv_rc)(KCtx *,KhReaction *)=reaction_fn;
+    int (*sv_rn)(KCtx *,const KhReaction *,char *,size_t)=react_name_fn; int (*sv_pause)(KCtx *,KhPauseMenu *)=pause_fn;
+    char *sv_env=getenv("KHNMC_ROUTE_DIFFICULTY"); char sv_envv[16]=""; if(sv_env) snprintf(sv_envv,sizeof sv_envv,"%s",sv_env); unsetenv("KHNMC_ROUTE_DIFFICULTY");
+    cond_fn=t_cond; cursor_fn=t29_cur; target_fn=t29_target; pos_fn=t29_pos; yaw_fn=t29_yaw; enemy_fn=t29_enemy; object_fn=t31_object; reaction_fn=t31_react; react_name_fn=t31_rname;
+    memset(t_val,0,sizeof t_val); t29_step=0; t29_frozen=0; t29_pos_ok=t29_cam_ok=1; t29_enemies=0;
+    /* 1. parse */
+    QCHECK(t_load(g,"@react until message\n") && nsteps==1 && steps[0].type==ST_REACT && steps[0].react_id==-1 && !steps[0].to_object && steps[0].c.kind==KR_MESSAGE && steps[0].every==20 && steps[0].hold==2);
+    QCHECK(t_load(g,"@react id 31 on N_EX690_TT_TUTOR_RTN until area 7 every 10 hold 3 timeout 99\n+1 +1 B\n") && nsteps==1 && steps[0].react_id==31 && steps[0].to_object && !strcmp(steps[0].obj_name,"N_EX690_TT_TUTOR_RTN") &&
+           steps[0].c.kind==KR_AREA && steps[0].c.arg==7 && steps[0].every==10 && steps[0].hold==3 && steps[0].timeout==99 && steps[0].nrel==1);
+    QCHECK(t_load(g,"@react id 0x22b until not reaction\n") && steps[0].react_id==555 && steps[0].c.kind==KR_REACTION && steps[0].c.neg);
+    QCHECK(t_load(g,"@goto object SAVE_POINT radius 60 until reaction-on SAVE_POINT stall 400 timeout 3000\n") && nsteps==1 && steps[0].type==ST_GOTO && steps[0].to_object && !steps[0].to_enemy && !strcmp(steps[0].obj_name,"SAVE_POINT") &&
+           steps[0].radius==60.0f && steps[0].stall==400 && steps[0].has_until && steps[0].c.kind==KR_REACTION_ON && kh_route_name(steps[0].c.arg) && !strcmp(kh_route_name(steps[0].c.arg),"SAVE_POINT"));
+    QCHECK(t_load(g,"@wait mission-id 0xa9\n@wait objective 0x4307\n@wait information 0x375a\n@wait reaction\n@wait reaction-id 31\n@wait lock-on\n@wait message-choice 1\n@wait menu-id 8\n@wait menu-page 15\n@wait menu-locked\n@wait item-slot 1\n@wait mission-count1 3\n@wait mission-count2 2\n") && nsteps==13 &&
+           steps[0].c.kind==KR_MISSION_ID && steps[0].c.arg==0xa9 && steps[1].c.kind==KR_OBJECTIVE && steps[1].c.arg==0x4307 && steps[2].c.kind==KR_INFORMATION && steps[2].c.arg==0x375a && steps[3].c.kind==KR_REACTION && steps[4].c.kind==KR_REACTION_ID && steps[4].c.arg==31 &&
+           steps[5].c.kind==KR_LOCK_ON && steps[6].c.kind==KR_MESSAGE_CHOICE && steps[6].c.arg==1 && steps[7].c.kind==KR_MENU_ID && steps[7].c.arg==8 && steps[8].c.kind==KR_MENU_PAGE && steps[8].c.arg==15 && steps[9].c.kind==KR_MENU_LOCKED &&
+           steps[10].c.kind==KR_ITEM_SLOT && steps[10].c.arg==1 && steps[11].c.kind==KR_MISSION_COUNT1 && steps[11].c.arg==3 && steps[12].c.kind==KR_MISSION_COUNT2 && steps[12].c.arg==2);
+    QCHECK(t_load(g,"@expect not menu-text 0x44b\n@wait menu-text 1105\n") && nsteps==2 && steps[0].c.kind==KR_MENU_TEXT && steps[0].c.arg==0x44b && steps[0].c.neg && steps[1].c.arg==1105);
+    QCHECK(t_load(g,"@expect progress-flag 0x834\n@expect not menu-flag 0x70\n@wait menu-flag 255\n") && nsteps==3 && steps[0].c.kind==KR_PROGRESS_FLAG && steps[0].c.arg==0x834 && !steps[0].c.neg &&
+           steps[1].c.kind==KR_MENU_FLAG && steps[1].c.arg==0x70 && steps[1].c.neg && steps[2].c.arg==255);
+    QCHECK(t_load(g,"@select message-choice 1 timeout 200\n+1 +3 A\n") && nsteps==1 && steps[0].type==ST_SELECT && steps[0].c.kind==KR_MESSAGE_CHOICE && steps[0].c.arg==1 && steps[0].nrel==1);
+    QCHECK(t_load(g,"@press X held RT until mission-count2 3 every 30 hold 3 timeout 9000\n") && nsteps==1 && steps[0].type==ST_PRESS && steps[0].pad.buttons==0x4000 && !steps[0].pad.rt && steps[0].held.rt==255 && !steps[0].held.buttons && steps[0].every==30 && steps[0].hold==3);
+    QCHECK(t_load(g,"@press A 100 -200 held LB+LT until area 1\n") && steps[0].pad.buttons==0x1000 && steps[0].pad.lx==100 && steps[0].pad.ly==-200 && steps[0].held.buttons==0x100 && steps[0].held.lt==255);
+    { int a=kh_route_name_intern("T31_NAME_A"), b=kh_route_name_intern("T31_NAME_B"); QCHECK(a>=0 && b>=0 && a!=b && kh_route_name_intern("T31_NAME_A")==a && !strcmp(kh_route_name(b),"T31_NAME_B") && !kh_route_name(-1) && !kh_route_name(10000));
+      QCHECK(kh_route_name_intern("0123456789012345678901234567890123456789")==-1 && kh_route_name_intern("")==-1 && kh_route_name_intern("012345678901234567890123456789012345678")>=0); }
+    /* @if-difficulty: the step exists only in a run of that difficulty; its relative lines go with it */
+    QCHECK(t_load(g,"@difficulty 3\n@if-difficulty 3 @wait area 1\n@if-difficulty 1 @wait area 2\n@wait area 3\n") && nsteps==2 && steps[0].c.arg==1 && steps[1].c.arg==3 && !strcmp(steps[0].text,"@wait area 1"));
+    QCHECK(t_load(g,"@difficulty 1\n@if-difficulty 3 @wait area 1\n+1 +2 A\n@if-difficulty 1 @expect area 2\n@wait area 3\n+1 +1 B\n") && nsteps==2 && steps[0].type==ST_EXPECT && steps[0].c.arg==2 && steps[0].nrel==0 && steps[1].c.arg==3 && steps[1].nrel==1);
+    /* 2. @react: Y (0x8000) for `hold` of every `every` frames only while a usable reaction command is offered (and it is the one the
+     *    step names); when `until` holds: one released frame, then the relative press */
+    { memset(&t31_rc,0,sizeof t31_rc); t31_rc_name[0]=0; memset(t_val,0,sizeof t_val);
+      QCHECK(t_load(g,"@react until area 7 every 10 hold 2\n+1 +1 B\n"));
+      u16 bt[80]; int any=0; for(u64 n=1;n<=10;n++){ route_tick(g,n); if(route_pad.buttons||route_pad.lx||route_pad.ly) any++; }
+      QCHECK(any==0 && !steps[0].met && react_presses==0);                                   /* nothing offered: nothing pressed */
+      t31_rc.offered=t31_rc.usable=1; t31_rc.cmd=31; int edges=0,other=0,longest=0,run=0;
+      for(u64 n=11;n<=40;n++){ route_tick(g,n); bt[n-11]=route_pad.buttons; if(bt[n-11]&&bt[n-11]!=0x8000) other++; if(bt[n-11]==0x8000){ if(n==11||bt[n-12]!=0x8000) edges++; run++; if(run>longest) longest=run; } else run=0; }
+      QCHECK(edges==3 && other==0 && longest==2 && react_presses==3 && react_seen==31);
+      t31_rc.usable=0; t31_rc.state=5; int n5=0; for(u64 n=41;n<=70;n++){ route_tick(g,n); if(n>=43 && route_pad.buttons) n5++; } QCHECK(n5==0);   /* shown but refused: not pressed */
+      t_val[KR_AREA]=7; u16 last=route_pad.buttons; route_tick(g,71); QCHECK(steps[0].met==71 && route_pad.buttons==(last?0:0x2000)); route_tick(g,72); QCHECK(route_pad.buttons==(last?0x2000:0)); t_val[KR_AREA]=0;
+      /* only the command it names / the object it names */
+      t31_rc.usable=1; t31_rc.state=0; t31_rc.cmd=555; QCHECK(t_load(g,"@react id 31 until area 7\n")); any=0; for(u64 n=1;n<=30;n++){ route_tick(g,n); if(route_pad.buttons) any++; } QCHECK(any==0 && react_seen==555);
+      t31_rc.cmd=31; for(u64 n=31;n<=60;n++){ route_tick(g,n); if(route_pad.buttons==0x8000) any++; } QCHECK(any>0);
+      snprintf(t31_rc_name,sizeof t31_rc_name,"N_EX520_RTN"); QCHECK(t_load(g,"@react on N_EX690_TT_TUTOR_RTN until area 7\n")); any=0; for(u64 n=1;n<=30;n++){ route_tick(g,n); if(route_pad.buttons) any++; } QCHECK(any==0);
+      snprintf(t31_rc_name,sizeof t31_rc_name,"N_EX690_TT_TUTOR_RTN"); for(u64 n=31;n<=60;n++){ route_tick(g,n); if(route_pad.buttons==0x8000) any++; } QCHECK(any>0);
+      memset(&t31_rc,0,sizeof t31_rc); t31_rc_name[0]=0; }
+    /* 3. @goto object: walks to the object of that name (on the bearing), stops within the radius; no such object: he stands; `until` */
+    { t29_x=0; t29_z=0; t29_cam=0.3f; t29_maxdev=0; snprintf(t31_obj_name,sizeof t31_obj_name,"SHOP"); t31_ox=0; t31_oz=500; t31_obj_n=1; t31_guide=0;
+      QCHECK(t_load(g,"@goto object SHOP radius 100 stall 50\n")); t29_run(g,1,60,t31_ox,t31_oz);
+      QCHECK(steps[0].met>0 && hypotf(t29_x-t31_ox,t29_z-t31_oz)<=100.0f && hypotf(t29_x-t31_ox,t29_z-t31_oz)>=85.0f && t29_maxdev<0.001f);
+      t29_x=0; t29_z=0; QCHECK(t_load(g,"@goto object OTHER radius 100 stall 50\n")); int any=0; for(u64 n=1;n<=20;n++){ t29_run(g,n,n,0,0); if(route_pad.lx||route_pad.ly) any++; }
+      QCHECK(any==0 && !steps[0].met && t29_x==0 && t29_z==0 && goto_noobj);                 /* another name: no walk to nowhere */
+      t29_x=0; t29_z=0; QCHECK(t_load(g,"@goto object SHOP radius 100 until reaction-on SHOP stall 50\n")); t29_run(g,1,10,t31_ox,t31_oz); QCHECK(!steps[0].met && t29_z>50.0f);
+      t_val[KR_REACTION_ON]=steps[0].c.arg; t29_run(g,11,11,t31_ox,t31_oz); QCHECK(steps[0].met==11); t_val[KR_REACTION_ON]=0; }
+    /* 4. @press ... held: the held buttons stay down between the presses, the pressed ones come for `hold` of every `every` frames */
+    { memset(t_val,0,sizeof t_val); QCHECK(t_load(g,"@press X held RT until area 7 every 10 hold 3\n"));
+      int in_ok=0,out_ok=0,bad=0; for(u64 n=1;n<=40;n++){ route_tick(g,n); int in=(n-1)%10<3;
+          if(in){ if(route_pad.buttons==0x4000 && route_pad.rt==255) in_ok++; else bad++; } else { if(route_pad.buttons==0 && route_pad.rt==255) out_ok++; else bad++; } }
+      QCHECK(in_ok==12 && out_ok==28 && bad==0);
+      t_val[KR_AREA]=7; route_tick(g,41); QCHECK(steps[0].met==41 && route_pad.buttons==0 && route_pad.rt==0); t_val[KR_AREA]=0; }
+    /* 5. @skip with a message page waiting: A (never START); 6. @fight with a page waiting and no enemy: A on the attack cadence */
+    { pause_fn=t30_pause; t30_up=0; t30_events=0; t30_nrows=2; t30_rows[0]=6; t30_rows[1]=5; memset(t_val,0,sizeof t_val); t_val[KR_MESSAGE]=1; cursor_fn=t31_cur; t31_choice=-1;
+      QCHECK(t_load(g,"@skip until area 7 timeout 1000\n")); int a=0,st=0; u16 prev=0; for(u64 n=1;n<=100;n++){ route_tick(g,n); u16 b=route_pad.buttons, e=b&~prev; prev=b; if(e&0x1000) a++; if(e&0x10) st++; }
+      QCHECK(a>=3 && st==0 && skip_pages==(u64)a && skip_starts==0);
+      t_val[KR_MESSAGE]=0; for(u64 n=101;n<=140;n++){ route_tick(g,n); u16 b=route_pad.buttons, e=b&~prev; prev=b; if(e&0x10) st++; } QCHECK(st>=1);   /* no message: START as before */
+      pause_fn=sv_pause;
+      t29_x=0; t29_z=0; t29_enemies=0; t_val[KR_MESSAGE]=1; QCHECK(t_load(g,"@fight until area 7 every 20 hold 3\n")); a=0; int stick=0; prev=0;
+      for(u64 n=1;n<=60;n++){ t29_run(g,n,n,0,0); u16 b=route_pad.buttons, e=b&~prev; prev=b; if(e&0x1000) a++; if(route_pad.lx||route_pad.ly) stick++; }
+      QCHECK(a==3 && stick==0 && fight_pages==3 && !steps[0].met);
+      t_val[KR_MESSAGE]=0; a=0; for(u64 n=61;n<=100;n++){ t29_run(g,n,n,0,0); if(route_pad.buttons) a++; } QCHECK(a==0);   /* no message and no enemy: nothing pressed, as before */
+      cursor_fn=t29_cur; }
+    /* 7. @select message-choice: DPAD_DOWN moves the choice window's cursor to the row, then the relative A */
+    { cursor_fn=t31_cur; target_fn=t31_tgt; t29_nrows=2; t31_choice=0; memset(t_val,0,sizeof t_val);
+      QCHECK(t_load(g,"@select message-choice 1 timeout 100\n+1 +2 A\n")); u16 prev=0; int downs=0,ups=0,a=0;
+      for(u64 n=1;n<=40;n++){ route_tick(g,n); u16 b=route_pad.buttons, e=b&~prev; prev=b; if(e&2){ downs++; if(t31_choice<t29_nrows-1) t31_choice++; } if(e&1){ ups++; if(t31_choice>0) t31_choice--; } if(b==0x1000) a++; }
+      QCHECK(t31_choice==1 && downs==1 && ups==0 && a==2 && route_done);
+      t31_choice=-1; cursor_fn=t29_cur; target_fn=t29_target; }
+    /* 8. named fatals and load errors in a child */
+    if(kh_fork_ok()){
+        char o[16384];
+        t29_x=0; t29_z=0; t29_cam=0; snprintf(t31_obj_name,sizeof t31_obj_name,"SHOP"); t31_obj_n=1; t31_guide=0; t31_ox=0; t31_oz=3000; t29_frozen=1; t_fatal_txt="@goto object SHOP stall 30\n"; t31_ticks=200;
+        QCHECK(t_child(t31_body,o,sizeof o)==3 && strstr(o,"route-goto-stalled:") && strstr(o,"no progress toward the object SHOP (0, 3000) for 30 game frames"));
+        t29_frozen=0; t_fatal_txt="@goto object NOWHERE stall 30\n";
+        QCHECK(t_child(t31_body,o,sizeof o)==3 && strstr(o,"route-goto-stalled:") && strstr(o,"no object named NOWHERE is in the object list"));
+        t29_x=0; t29_z=0; t31_ox=0; t31_oz=300; t31_guide=1; t_fatal_txt="@goto object SHOP radius 100 until area 7 stall 30 timeout 5000\n"; t31_ticks=200;
+        QCHECK(t_child(t31_guide_body,o,sizeof o)==0);                                          /* a guide who keeps his distance is followed (1,500 units and more), not a stall */
+        t31_guide=0; t31_oz=500;
+        memset(&t31_rc,0,sizeof t31_rc); t31_rc.offered=t31_rc.usable=1; t31_rc.cmd=31; t_fatal_txt="@react id 31 until area 7 timeout 50\n"; t31_ticks=200;
+        QCHECK(t_child(t31_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"what the reaction command leads to (the current area id is N) did not come within 50 game frames; the reaction button was pressed 3 times; the command menu offers a reaction command now (command 31)"));
+        /* review of task 31: an offer that cannot be answered is named in the time-out (and never pressed) */
+        t31_rc.usable=0; t31_rc.closed="TEST GATE";
+        QCHECK(t_child(t31_body,o,sizeof o)==3 && strstr(o,"route-wait-timeout:") && strstr(o,"the reaction button was pressed 0 times; the command menu offers a reaction command now (command 31), which cannot be answered now: TEST GATE") &&
+               strstr(o,"game frames with an offer of what the step answers: 0 answerable, ") && strstr(o,"seen but not answerable (an offer was there, never answerable: see the reason)"));
+        memset(&t31_rc,0,sizeof t31_rc);
+        /* review of task 31: the frame a Y press lands in.  The handler picks the entry again at that frame's start; when the entry there is
+         * another answerable command than the step answers, the press may have answered it: route-react-other-command.  Not answerable
+         * there, or a step that answers any command: no fatal */
+        { static const struct { const char *txt, *name0, *name1; int cmd1, usable1, status; const char *msg; } lc[]={
+              {"@react on SHOP until area 7 timeout 500\n","SHOP","OTHER",31,1,3,"the game's entry was command 31 on OTHER, answerable; the step answers only a command on SHOP"},
+              {"@react id 31 until area 7 timeout 500\n","SHOP","SHOP",555,1,3,"the game's entry was command 555 on SHOP, answerable; the step answers only command 31"},
+              {"@react id 31 on SHOP until area 7 timeout 500\n","SHOP","OTHER",31,1,3,"answerable; the step answers only command 31 on SHOP"},
+              {"@react on SHOP until area 7 timeout 500\n","SHOP","SHOP",31,1,0,NULL},          /* the same: pressed on as before */
+              {"@react on SHOP until area 7 timeout 500\n","SHOP","OTHER",31,0,0,NULL},         /* another, not answerable: the press did nothing */
+              {"@react until area 7 timeout 500\n","SHOP","OTHER",555,1,0,NULL} };             /* the step answers whatever is offered */
+          for(size_t i=0;i<sizeof lc/sizeof *lc;i++){ memset(&t31_rc,0,sizeof t31_rc); t31_rc.offered=t31_rc.usable=1; t31_rc.cmd=31; snprintf(t31_rc_name,sizeof t31_rc_name,"%s",lc[i].name0);
+              memset(&t31_land,0,sizeof t31_land); t31_land.offered=1; t31_land.usable=lc[i].usable1; t31_land.cmd=lc[i].cmd1; t31_land.closed=lc[i].usable1?NULL:"TEST GATE"; snprintf(t31_land_name,sizeof t31_land_name,"%s",lc[i].name1);
+              memset(t_val,0,sizeof t_val); t_fatal_txt=lc[i].txt; int st=t_child(t31_land_body,o,sizeof o);
+              QCHECK(st==lc[i].status && (!lc[i].msg || (strstr(o,"route-react-other-command: ") && strstr(o,"the reaction button pressed for game frame ") && strstr(o,lc[i].msg))));
+              if(st!=lc[i].status || (lc[i].msg && !strstr(o,lc[i].msg))) fprintf(stderr,"  landing case %zu: status %d: %.400s\n",i,st,o); }
+          memset(&t31_rc,0,sizeof t31_rc); t31_rc_name[0]=0; }
+        /* review of task 31: a reader that cannot read the state: neither the condition nor its negation holds; an @expect on it is the
+         * named fatal route-condition-unreadable, a wait goes on waiting and says so in its time-out */
+        { static const struct { const char *txt; int kind, status; const char *msg; } uc[]={
+              {"@expect not item-slot 1\n",KR_ITEM_SLOT,3,"route-condition-unreadable: "},
+              {"@expect item-slot 1\n",KR_ITEM_SLOT,3,"route-condition-unreadable: "},
+              {"@expect not hp-below-max\n",KR_HP_BELOW_MAX,3,"line 1 `@expect not hp-below-max`: the state this condition reads cannot be read now"},
+              {"@expect not command-has 3\n",KR_COMMAND_HAS,3,"route-condition-unreadable: "},
+              {"@wait not mp-below-max timeout 20\n",KR_MP_BELOW_MAX,3,"NOT: the player's MP is below its maximum never came within 20 game frames (its reader cannot read the state now: neither it nor its negation holds)"},
+              {"@expect not item-slot 1\n",-1,0,NULL} };                                   /* readable, no Potion in a slot: passes */
+          for(size_t i=0;i<sizeof uc/sizeof *uc;i++){ memset(t_val,0,sizeof t_val); memset(t_unread,0,sizeof t_unread); if(uc[i].kind>=0) t_unread[uc[i].kind]=1;
+              t_fatal_txt=uc[i].txt; t_fatal_ticks=40; int st=t_child(t_fatal_body,o,sizeof o);
+              QCHECK(st==uc[i].status && (!uc[i].msg || strstr(o,uc[i].msg)) && (uc[i].status==0 || !strstr(o,"route-expect-failed")));
+              if(st!=uc[i].status || (uc[i].msg && !strstr(o,uc[i].msg))) fprintf(stderr,"  unreadable case %zu: status %d: %.400s\n",i,st,o); }
+          memset(t_unread,0,sizeof t_unread); memset(t_val,0,sizeof t_val); }
+        { pause_fn=t30_pause; t30_up=0; t30_events=0; cursor_fn=t31_cur; t31_choice=0; memset(t_val,0,sizeof t_val); t_val[KR_MESSAGE]=1; t_fatal_txt="@skip until area 7 timeout 500\n"; t30_skip_ticks=50;
+          QCHECK(t_child(t30_skip_body,o,sizeof o)==3 && strstr(o,"route-skip-choice:") && strstr(o,"a message window asks for a choice"));
+          t29_enemies=0; t_fatal_txt="@fight until area 7 timeout 500\n"; t31_ticks=50;
+          QCHECK(t_child(t31_body,o,sizeof o)==3 && strstr(o,"route-fight-choice:") && strstr(o,"a message window asks for a choice during the fight"));
+          pause_fn=sv_pause; cursor_fn=t29_cur; t31_choice=-1; memset(t_val,0,sizeof t_val); }
+        static const struct { const char *txt, *msg; } bad[]={
+            {"@react\n","line 1: @react [id N] [on NAME] until COND"}, {"@react until\n","line 1: a condition is missing"}, {"@react id 0 until area 1\n","line 1: @react id N: N is a command id"},
+            {"@react id 31 area 1\n","line 1: @react [id N] [on NAME] until COND"}, {"@react until area 1 hold 9 every 9\n","line 1: @react: hold must be shorter than every"},
+            {"@react until area 1 speed 2\n","line 1: unknown option for @react"}, {"@react on 0123456789012345678901234567890123456789 until area 1\n","line 1: @react on NAME: NAME is an object's model name"},
+            {"@goto object\n","line 1: @goto object NAME"}, {"@goto object radius 50\n","line 1: @goto object NAME"}, {"@goto object 0123456789012345678901234567890123456789\n","line 1: @goto object NAME"},
+            {"@wait reaction-on\n","line 1: this condition takes an object's model name"}, {"@wait reaction-on 0123456789012345678901234567890123456789\n","line 1: the condition's name is too long"},
+            {"@press X held until area 1\n","line 1: @press BUTTONS held BUTTONS until COND: bad held buttons"}, {"@press X held X until area 1\n","line 1: @press BUTTONS held BUTTONS: a button cannot be both pressed and held"},
+            {"@wait menu-page 256\n","line 1: the condition's number is out of range"}, {"@wait menu-flag 256\n","line 1: the condition's number is out of range"}, {"@wait progress-flag 0x8000\n","line 1: the condition's number is out of range"}, {"@wait menu-text 0\n","line 1: the condition's number is out of range"}, {"@wait item-slot 0\n","line 1: the condition's number is out of range"},
+            {"@difficulty 1\n@if-difficulty 4 @wait area 1\n","line 2: @if-difficulty N STEP"}, {"@difficulty 1\n@if-difficulty 1 area 1\n","line 2: @if-difficulty N STEP"},
+            {"@if-difficulty 1 @wait area 1\n","uses `difficulty` in a condition but sets none"}, {"@select message-choice\n","line 1: @select"},
+        };
+        for(size_t i=0;i<sizeof bad/sizeof *bad;i++){ t_fatal_txt=bad[i].txt; t31_ticks=1;
+            int st=t_child(t31_body,o,sizeof o); QCHECK(st==3 && strstr(o,"scripted XInput: ") && strstr(o,bad[i].msg)); if(st!=3||!strstr(o,bad[i].msg)) fprintf(stderr,"  case %zu: status %d: %.300s\n",i,st,o); }
+    } else kh_selftest_not_run("input route Q31","@goto object / @react / @skip / @fight fatals, the followed guide, load errors, the landing frame of a Y press and unreadable conditions (in a child)",42);
+    /* 9. the 2026-11-17 review of the scripted controller.
+     *    (a) an @expect reads its counting conditions against the baseline of the step before it (before the fix every step took a
+     *        fresh one in the tick it read its condition: `@expect item-drain` could never pass, `@expect not item-drain` never fail).
+     *        The REAL condition reader on a recorded item application; each outcome in a child (a failed @expect is a named fatal). */
+    if(kh_fork_ok()){
+        char o[16384]; int (*sv_c)(KCtx *,int,int,u64,const KhRouteBase *)=cond_fn; cond_fn=kh_route_cond_eval;
+        struct kh_item_obs sv_obs; kh_mod_item_obs(&sv_obs);
+        static const struct kh_item_obs drain={.id=1,.pct=40,.mult=100,.cmd=23,.byte2f=2,.reversed=1,.hp_before=20,.hp_after=12,.hp_max=20,.mp_before=100,.mp_after=100,.mp_max=100,.hp_amount=-8,.hp_call=1};
+        static const struct kh_item_obs heal={.id=1,.pct=40,.mult=100,.cmd=23,.byte2f=0,.reversed=0,.hp_before=12,.hp_after=20,.hp_max=20,.mp_before=100,.mp_after=100,.mp_max=100,.hp_amount=8,.hp_call=1};
+        static const struct { const char *txt; const struct kh_item_obs *ob; int status; const char *msg; } ex[]={
+            {"@press A until item-uses 1 timeout 30\n@expect item-drain\n@expect not item-heal\n@expect item-uses 1\n@expect not item-uses 2\n",&drain,0,NULL},
+            {"@press A until item-uses 1 timeout 30\n@expect not item-drain\n",&drain,3,"route-expect-failed: "},
+            {"@press A until item-uses 1 timeout 30\n@expect item-heal\n",&drain,3,"line 2 `@expect item-heal`: the game is not in this state"},
+            {"@press A until item-uses 1 timeout 30\n@expect item-heal\n@expect not item-drain\n",&heal,0,NULL},
+            {"@press A until item-uses 1 timeout 30\n@expect item-drain\n",&heal,3,"line 2 `@expect item-drain`: the game is not in this state"},
+            {"@press A until item-uses 1 timeout 30\n@wait frames 2\n@expect not item-drain\n@expect not item-uses 1\n",&drain,0,NULL},   /* a step between: its own baseline */
+            {"@wait frames 5\n@expect frames 5\n@expect not frames 6\n@expect not item-uses 1\n",NULL,0,NULL},
+            {"@wait frames 5\n@expect frames 6\n",NULL,3,"line 2 `@expect frames 6`: the game is not in this state"},
+        };
+        for(size_t i=0;i<sizeof ex/sizeof *ex;i++){ memset(&t31_obs,0,sizeof t31_obs); if(ex[i].ob) t31_obs=*ex[i].ob; t31_obs_at=ex[i].ob?5:-1; t_fatal_txt=ex[i].txt;
+            int st=t_child(t31_item_body,o,sizeof o); QCHECK(st==ex[i].status && (!ex[i].msg || strstr(o,ex[i].msg)));
+            if(st!=ex[i].status || (ex[i].msg && !strstr(o,ex[i].msg))) fprintf(stderr,"  expect case %zu: status %d: %.400s\n",i,st,o); }
+        kh_mod_item_obs_test_set(&sv_obs); cond_fn=sv_c;
+    /*    (b) `@hold FRAME until initial-state N [timeout T]`: a hold not released by present FRAME-1+T is the named fatal
+     *        input-hold-timeout (before: no time-out at all); a state that was seen is no time-out; the option's load errors */
+        long long sv_first=kh_phase_initial_first(3);
+        kh_phase_test_set_initial_first(3,-1); t_fatal_txt="@hold 165 until initial-state 3 timeout 100\n180 182 A\n";
+        int st=t_child(t31_hold_body,o,sizeof o);
+        QCHECK(st==3 && strstr(o,"present 263 polled") && !strstr(o,"present 264 polled") && strstr(o,"kh: FATAL: input-hold-timeout: ") &&
+               strstr(o," line 1 `@hold 165 until initial-state 3`: the Initial Settings screen did not reach state 3 within 100 presents of script frame 164 (now present 264,"));
+        if(st!=3) fprintf(stderr,"  hold time-out: status %d: %.400s\n",st,o);
+        t_fatal_txt="@hold 165 until initial-state 3\n180 182 A\n"; st=t_child(t31_hold_body,o,sizeof o);                 /* the default: 6,000 presents */
+        QCHECK(st==3 && strstr(o,"present 264 polled") && strstr(o,"within 6000 presents of script frame 164 (now present 100000,"));
+        kh_phase_test_set_initial_first(3,250); st=t_child(t31_hold_body,o,sizeof o);                                       /* seen: the next poll releases it */
+        QCHECK(st==0 && strstr(o,"present 100000 polled") && !strstr(o,"input-hold-timeout"));
+        static const struct { const char *txt, *msg; } hb[]={
+            {"@hold 165 until initial-state 3 timeout 0\n180 182 A\n","line 1: @hold FRAME until initial-state N [timeout T]: T is a number of presents"},
+            {"@hold 165 until initial-state 3 timeout x\n180 182 A\n","line 1: @hold FRAME until initial-state N [timeout T]"},
+            {"@hold 165 until initial-state 3 speed 50\n180 182 A\n","line 1: @hold FRAME until initial-state N [timeout T]"},
+            {"@hold 165 until initial-state 3 timeout\n180 182 A\n","invalid "}};
+        for(size_t i=0;i<sizeof hb/sizeof *hb;i++){ t_fatal_txt=hb[i].txt; t_fatal_ticks=1; st=t_child(t_fatal_body,o,sizeof o);
+            QCHECK(st==3 && strstr(o,"scripted XInput: invalid ") && strstr(o,hb[i].msg)); if(st!=3||!strstr(o,hb[i].msg)) fprintf(stderr,"  hold case %zu: status %d: %.300s\n",i,st,o); }
+        kh_phase_test_set_initial_first(3,sv_first);
+    } else kh_selftest_not_run("input route Q31","the review's @expect baseline and @hold time-out (in a child)",15);
+    /*    (b) the exit status: an unfinished script turns 0 into 3 with `kh: FATAL: input-script-unfinished: ...`; a non-zero status
+     *        and a finished script are left alone */
+    { char o[2048]; FILE *tf; size_t nr; long long sv_first=kh_phase_initial_first(3); int sv_a=t_val[KR_AREA];
+#define T31_STATUS(code,expect) do{ tf=kh_tmpfile(); o[0]=0; int r_=-99; if(tf){ r_=kh_input_exit_status((code),tf); rewind(tf); nr=fread(o,1,sizeof o-1,tf); o[nr]=0; fclose(tf); } QCHECK(r_==(expect)); }while(0)
+      kh_input_load(g,NULL); T31_STATUS(0,0); QCHECK(!o[0]); T31_STATUS(1,1);
+      memset(t_val,0,sizeof t_val); QCHECK(t_load(g,"@wait area 7\n@wait area 8\n"));
+      T31_STATUS(0,3); QCHECK(strstr(o,"kh: FATAL: input-script-unfinished: the route ") && strstr(o," is not done: 0 of 2 steps met, waiting at line 1 `@wait area 7` since game frame 0") && strstr(o,"status 3 instead of 0"));
+      T31_STATUS(2,2); QCHECK(!o[0]);
+      t_val[KR_AREA]=7; route_tick(g,1); T31_STATUS(0,3); QCHECK(strstr(o,"1 of 2 steps met, waiting at line 2 `@wait area 8` since game frame 1"));
+      t_val[KR_AREA]=8; route_tick(g,2); route_tick(g,3); QCHECK(route_done); T31_STATUS(0,0); QCHECK(!o[0]);
+      kh_phase_test_set_initial_first(3,-1); QCHECK(t_load(g,"@hold 165 until initial-state 3\n180 182 A\n"));
+      T31_STATUS(0,3); QCHECK(strstr(o,"input-script-unfinished: ") && strstr(o," line 1 `@hold 165 until initial-state 3` was never released: the Initial Settings screen never reached state 3"));
+      kh_phase_test_set_initial_first(3,120); (void)script_frame(130); atomic_store(&last_script_frame,181);
+      T31_STATUS(0,3); QCHECK(strstr(o,"the script's last frame 182 was not reached: its clock stopped at script frame 181"));
+      atomic_store(&last_script_frame,182); T31_STATUS(0,0); QCHECK(!o[0]);
+      QCHECK(t_load(g,"10 20 A\n300 310 B\n")); atomic_store(&last_script_frame,305); T31_STATUS(0,3); QCHECK(strstr(o,"last frame 310 was not reached"));
+      atomic_store(&last_script_frame,310); T31_STATUS(0,0);
+#undef T31_STATUS
+      atomic_store(&last_script_frame,0); kh_phase_test_set_initial_first(3,sv_first); t_val[KR_AREA]=sv_a; }
+    kh_input_load(g,NULL);
+    cond_fn=sv_cond; cursor_fn=sv_cur; target_fn=sv_tgt; pos_fn=sv_pos; yaw_fn=sv_yaw; enemy_fn=sv_en; object_fn=sv_obj; reaction_fn=sv_rc; react_name_fn=sv_rn; pause_fn=sv_pause;
+    /* Part 2: the real readers on synthetic memory */
+    {
+        const u64 FCB=GS_BASE+0x2a10620ull, POOL=GS_BASE+0x2a17290ull, SH=POOL+79*0x278ull, MSGT=GS_BASE+0x2a11668ull, RECS=GS_BASE+0x2a114a0ull;
+        static const struct { u64 a, n; } R[]={{0x2a11668,0x30},{0x2a0ff68,8},{0x2a114a0,0x180},{0x2a161e8,8},{0x2a10620+0xae0,0x10},{0x2a10620+0xb28,0x24},{0x2a10620+0x24,4},{0x2a10500,4},{0x717008,2},{0x2a171c8,8},{0x2b0d720,0x200},{0x2a16310,8},
+            {0x9006b0,1},{0x900724,4},{0xbee64c,8},{0x749804,4},{0x2a105d0,8},{0x2a10504,4},{0x9ab580,8},{0x2a0d628,8},{0x2a17290+79*0x278,0x278},
+            {0x9ab540,0x400},{0x9abc40,0x20}};
+        u8 *sv[sizeof R/sizeof *R]; for(size_t i=0;i<sizeof R/sizeof *R;i++){ sv[i]=malloc(R[i].n); memcpy(sv[i],(void*)XL(g,GS_BASE+R[i].a),R[i].n); }
+        for(int i=0;i<64;i++) wr64(g,GS_BASE+0x2b0d720ull+8ull*(u64)i,~0ull);              /* an id table of the test's own */
+#define EV(k,a) ev6(g,(k),(a),1000,990,0)
+#define WF(a,v) do{ float f_=(v); u32 u_; memcpy(&u_,&f_,4); wr32(g,(a),u_); }while(0)
+        /* a. messages: one table as the game's (count +4, entries of 8 bytes: id word, offset dword), four ids, three texts */
+        u64 T=ga_calloc(1,0x400); const u32 oA=0x40, oB=0x60, oC=0x80, oP=0x180;
+        wr32(g,T,1); wr32(g,T+4,5);
+        { static const u16 ids[]={0x1000,0x3f56,0x3f59,0x3f5c,0x4307}; const u32 offs[]={oP,oA,oA,oB,oC}; for(int i=0;i<5;i++){ wr16(g,T+8+8*(u64)i,ids[i]); wr32(g,T+8+8*(u64)i+4,offs[i]); } }
+        memcpy((void*)XL(g,T+oA),t31_m_heartless,sizeof t31_m_heartless); memcpy((void*)XL(g,T+oB),t31_m_man,sizeof t31_m_man); memcpy((void*)XL(g,T+oC),t31_m_shop,sizeof t31_m_shop);
+        { static const u8 two[]={0x2e,0x2f,0x10,0x30,0x31,0x02,0x90,0x00}; memcpy((void*)XL(g,T+oP),two,sizeof two); }   /* "AB" | page break | "CD" new line "0" */
+        wr64(g,MSGT,0); wr64(g,MSGT+0x10,T); wr64(g,MSGT+0x20,0);
+        char tx[700]; int tab=-1;
+        QCHECK(kh_route_message(g,0x3f5c,&tab)==T+oB && tab==1 && kh_route_message(g,0x3f5c|0x8000,NULL)==T+oB && kh_route_message(g,0x3f56,NULL)==T+oA && kh_route_message(g,0x3f59,NULL)==T+oA && kh_route_message(g,0x4307,NULL)==T+oC);
+        QCHECK(kh_route_message(g,0x3f5b,NULL)==0 && kh_route_message(g,0x4308,NULL)==0 && kh_route_message(g,0xfff,NULL)==0 && !kh_route_message_by_id(g,0x3f5b,tx,sizeof tx) && tx[0]==0);
+        QCHECK(kh_route_message_by_id(g,0x3f59,tx,sizeof tx) && !strcmp(tx,"Defeat the Heartless!"));                            /* EH03_INTRO1's INFORMATION line */
+        QCHECK(kh_route_message_by_id(g,0x3f5c,tx,sizeof tx) && !strcmp(tx,"Defeat the Mysterious Man!"));                       /* EH03_INTRO2 */
+        QCHECK(kh_route_message_by_id(g,0x4307,tx,sizeof tx) && !strcmp(tx,T31_SHOP_TEXT));                                       /* TT07_MS103 */
+        if(strcmp(tx,T31_SHOP_TEXT)) fprintf(stderr,"  got: %s\n",tx);
+        QCHECK(kh_route_message_id(g,T+oA)==0x3f56 && kh_route_message_id(g,T+oB)==0x3f5c && kh_route_message_id(g,T+oB+1)==-1 && kh_route_message_id(g,T+oC)==0x4307);
+        QCHECK(kh_route_message_id_of(g,T+oC+40)==0x4307 && kh_route_message_id_of(g,T+oB+3)==0x3f5c && kh_route_message_id_of(g,T+oP+3)==0x1000 && kh_route_message_id_of(g,T-8)==-1);
+        QCHECK(kh_route_message_text(g,T+oP,tx,sizeof tx)==8 && !strcmp(tx,"ABCD 0"));                                               /* the whole message: the page break is no text */
+        QCHECK(kh_route_message_page(g,T+oP,tx,sizeof tx)==3 && !strcmp(tx,"AB") && kh_route_message_page(g,T+oP+3,tx,sizeof tx) && !strcmp(tx,"CD 0"));
+        QCHECK(kh_route_message_text(g,0,tx,sizeof tx)==0 && tx[0]==0);
+        if(GA_OK(GS_BASE+0x5c4cd0ull) && GA_OK(GS_BASE+0x5c4cefull) && rd8(g,GS_BASE+0x5c4cd1ull)==1 && rd8(g,GS_BASE+0x5c4cd7ull)==5){   /* the game's own table (0x3aec80): bytes a control code takes */
+            int same=1; for(int b=1;b<0x20;b++) if(b!=0x18 && kh_route_message_ctl_args(b)+1!=(int)rd8(g,GS_BASE+0x5c4cd0ull+(u64)b)) same=0; QCHECK(same); }
+        else kh_selftest_not_run("input route Q31","the control-code lengths against the image's table at 0x1405c4cd0 (not mapped)",1);
+        QCHECK(kh_route_message_ctl_args(7)==4 && kh_route_message_ctl_args(9)==1 && kh_route_message_ctl_args(0x10)==0 && kh_route_message_ctl_args(0x20)==-1);
+        /* b. the mission: its object, header, texts, the line; TT07_MS103, then the headers of EH03_INTRO1 and EH03_INTRO2 */
+        u64 M=ga_calloc(1,0x6b8), H=ga_calloc(1,0x40); KhObjective ob; char line[1500];
+        wr8(g,GS_BASE+0x717008,2); wr8(g,GS_BASE+0x717009,7); memset((void*)XL(g,RECS),0,0x180);
+        wr64(g,GS_BASE+0x2a0ff68ull,M); wr64(g,M+8,H); memcpy((void*)XL(g,M+0x40),"msn/us/TT07_MS103.bar",22);
+        wr16(g,H+2,0xa9); wr16(g,H+4,0x40); wr16(g,H+6,0); wr8(g,H+8,0x14); wr16(g,H+0xa,0x4307);
+        QCHECK(kh_route_objective(g,&ob) && ob.ok && ob.id==0xa9 && ob.flags==0x40 && ob.information==0 && ob.pause_kind==0x14 && ob.objective==0x4307 && ob.mission==M && ob.header==H && !strcmp(ob.path,"msn/us/TT07_MS103.bar") && !ob.record);
+        QCHECK(EV(KR_MISSION_ID,0xa9) && !EV(KR_MISSION_ID,0xab) && EV(KR_OBJECTIVE,0x4307) && !EV(KR_OBJECTIVE,0x4308) && EV(KR_INFORMATION,0) && !EV(KR_INFORMATION,0x3f5c));
+        kh_route_objective_format(g,8842,&ob,line,sizeof line);
+        QCHECK(!strcmp(line,"kh: objective: game frame 8842: mission TT07_MS103 (id 0xa9, flags 0x40, pause kind 0x14): objective message 0x4307: \"" T31_SHOP_TEXT "\"; INFORMATION message 0: none"));
+        { u64 r=RECS+2*0x40; wr16(g,r,0x14); wr32(g,r+0x18,t29_id(g,T+oC)); QCHECK(kh_route_objective(g,&ob) && ob.record==r && ob.text==T+oC); wr16(g,r,0x15); QCHECK(kh_route_objective(g,&ob) && !ob.record); wr16(g,r,0); }
+        memcpy((void*)XL(g,M+0x40),"msn/us/EH03_INTRO1.bar",23); wr16(g,H+2,0xb3); wr16(g,H+4,0xf1); wr16(g,H+6,0x3f59); wr8(g,H+8,5); wr16(g,H+0xa,0);
+        QCHECK(kh_route_objective(g,&ob) && ob.id==0xb3 && ob.objective==0 && ob.information==0x3f59 && EV(KR_INFORMATION,0x3f59) && EV(KR_OBJECTIVE,0));
+        kh_route_objective_format(g,4145,&ob,line,sizeof line);
+        QCHECK(!strcmp(line,"kh: objective: game frame 4145: mission EH03_INTRO1 (id 0xb3, flags 0xf1, pause kind 0x5): objective message 0: none; INFORMATION message 0x3f59: \"Defeat the Heartless!\""));
+        memcpy((void*)XL(g,M+0x40),"msn/us/EH03_INTRO2.bar",23); wr16(g,H+2,2); wr16(g,H+4,0x171); wr16(g,H+6,0x3f5c); wr16(g,H+0xa,0x3f5c);
+        kh_route_objective(g,&ob); kh_route_objective_format(g,6152,&ob,line,sizeof line);
+        QCHECK(!strcmp(line,"kh: objective: game frame 6152: mission EH03_INTRO2 (id 0x2, flags 0x171, pause kind 0x5): objective message 0x3f5c: \"Defeat the Mysterious Man!\"; INFORMATION message 0x3f5c: \"Defeat the Mysterious Man!\""));
+        wr16(g,H+0xa,0x4308); kh_route_objective(g,&ob); kh_route_objective_format(g,1,&ob,line,sizeof line); QCHECK(strstr(line,"objective message 0x4308: \"(message 0x4308 is in no loaded message table)\""));
+        wr64(g,M+8,0); QCHECK(!kh_route_objective(g,&ob) && !ob.ok && !EV(KR_MISSION_ID,2)); wr64(g,M+8,H);
+        wr8(g,GS_BASE+0x717008,0xff); QCHECK(!kh_route_objective(g,&ob) && !EV(KR_OBJECTIVE,0x4308)); wr8(g,GS_BASE+0x717008,2);
+        wr64(g,GS_BASE+0x2a0ff68ull,0); QCHECK(!kh_route_objective(g,&ob)); wr64(g,GS_BASE+0x2a0ff68ull,M);
+        /* b2. (review of task 31) the line is printed again when a text that was in no loaded table comes: EH03_INTRO1 (objective 0, so its
+         *     pause record never changes) starts before eh.bar is loaded; then the table comes; then nothing changes; then it goes */
+        { const char *ol=NULL; u64 l0; kh_route_objective_test_reset(); kh_route_message_test_reset(); wr64(g,GS_BASE+0x2a16310ull,0); memset((void*)XL(g,RECS),0,0x180);
+          memcpy((void*)XL(g,M+0x40),"msn/us/EH03_INTRO1.bar",23); wr16(g,H+2,0xb3); wr16(g,H+4,0xf1); wr16(g,H+6,0x3f59); wr8(g,H+8,5); wr16(g,H+0xa,0);
+          wr64(g,MSGT+0x10,0); l0=kh_route_objective_lines(NULL); kh_route_objective_tick(g,4153);
+          QCHECK(kh_route_objective_lines(&ol)==l0+1 && strstr(ol,"game frame 4153: mission EH03_INTRO1") && strstr(ol,"INFORMATION message 0x3f59: \"(message 0x3f59 is in no loaded message table)\""));
+          kh_route_objective_tick(g,4154); QCHECK(kh_route_objective_lines(NULL)==l0+1);                                          /* nothing changed: no line */
+          wr64(g,MSGT+0x10,T); kh_route_objective_tick(g,4160);
+          QCHECK(kh_route_objective_lines(&ol)==l0+2 && !strcmp(ol,"kh: objective: game frame 4160: mission EH03_INTRO1 (id 0xb3, flags 0xf1, pause kind 0x5): objective message 0: none; INFORMATION message 0x3f59: \"Defeat the Heartless!\""));
+          kh_route_objective_tick(g,4161); QCHECK(kh_route_objective_lines(NULL)==l0+2);
+          wr16(g,H+0xa,0x4307); kh_route_objective_tick(g,4162);                                                                  /* an objective whose text is there at once: one line */
+          QCHECK(kh_route_objective_lines(&ol)==l0+3 && strstr(ol,"objective message 0x4307: \"" T31_SHOP_TEXT "\""));
+          wr64(g,MSGT+0x10,0); kh_route_objective_tick(g,4163); QCHECK(kh_route_objective_lines(&ol)==l0+4 && strstr(ol,"objective message 0x4307: \"(message 0x4307 is in no loaded message table)\""));   /* the table goes */
+          wr64(g,MSGT+0x10,T); wr16(g,H+0xa,0); kh_route_objective_test_reset(); }
+        /* c. the mission's counters: gauges of 0x50 bytes from +0x160 (layout +8, target +0x24, value +0x38) */
+        { int v[3],t[3]; QCHECK(kh_route_mission_counters(g,v,t)==0 && !EV(KR_MISSION_COUNT1,0));
+          wr64(g,M+0x168,T); wr32(g,M+0x184,3); wr32(g,M+0x198,2); wr64(g,M+0x1b8,T); wr32(g,M+0x1d4,3); wr32(g,M+0x1e8,0);
+          QCHECK(kh_route_mission_counters(g,v,t)==2 && v[0]==2 && t[0]==3 && v[1]==0 && t[1]==3 && v[2]==0);
+          QCHECK(EV(KR_MISSION_COUNT1,2) && EV(KR_MISSION_COUNT1,1) && !EV(KR_MISSION_COUNT1,3) && EV(KR_MISSION_COUNT2,0) && !EV(KR_MISSION_COUNT2,1));
+          wr32(g,M+0x1e8,3); QCHECK(EV(KR_MISSION_COUNT2,3) && !EV(KR_MISSION_COUNT1,3));
+          wr64(g,M+0x1b8,0); QCHECK(kh_route_mission_counters(g,v,t)==1 && !EV(KR_MISSION_COUNT2,0) && EV(KR_MISSION_COUNT1,2));
+          wr64(g,GS_BASE+0x2a0ff68ull,0); QCHECK(kh_route_mission_counters(g,v,t)==0 && !EV(KR_MISSION_COUNT1,0)); wr64(g,GS_BASE+0x2a0ff68ull,M); }
+        /* d. the reaction command: the entry at FC+0xb40 (command +2, state +5), its parameters at FC+0xb28 (the target's id first) */
+        u64 obj=ga_calloc(1,0xe00), tobj=ga_calloc(1,0xe00), o2=ga_calloc(1,0xe00), o3=ga_calloc(1,0xe00), E1=ga_calloc(1,0x60), E2=ga_calloc(1,0x60), C=ga_calloc(1,8+0x30*2);
+        memcpy((void*)XL(g,E1+8),"N_EX690_TT_TUTOR_RTN",21); memcpy((void*)XL(g,E2+8),"N_EX520_RTN",12);
+        wr32(g,tobj+8,t29_id(g,E1)); wr32(g,o2+8,t29_id(g,E2)); wr32(g,o3+8,t29_id(g,E2));
+        wr32(g,C+4,2); wr16(g,C+8,31); wr16(g,C+8+8,0x3f5c); wr16(g,C+8+0x30,555); wr16(g,C+8+0x30+8,0x3f56); wr64(g,GS_BASE+0x2a161e8ull,C);
+        { KhReaction rc; char nm[80]; int i_t=kh_route_name_intern("N_EX690_TT_TUTOR_RTN"), i_f=kh_route_name_intern("N_EX520_RTN");
+          wr64(g,FCB+0xae0,obj); memset((void*)XL(g,FCB+0xb28),0,0x24);
+          wr64(g,FCB+0xae8,T); wr8(g,FCB+0xb3c,1); wr32(g,FCB+0x24,0); wr32(g,GS_BASE+0x2a10500ull,0); wr32(g,GS_BASE+0x9ab580ull,0);   /* the gates of 0x3b2340 / 0x408520 open */
+          QCHECK(!kh_route_reaction(g,&rc) && !rc.offered && !EV(KR_REACTION,-1) && !EV(KR_REACTION_ID,31));
+          wr16(g,FCB+0xb42,31); wr8(g,FCB+0xb45,0); wr32(g,FCB+0xb28,t29_id(g,tobj));
+          QCHECK(kh_route_reaction(g,&rc) && rc.offered && rc.usable && rc.cmd==31 && rc.state==0 && rc.target_id==t29_id(g,tobj));
+          QCHECK(EV(KR_REACTION,-1) && EV(KR_REACTION_ID,31) && !EV(KR_REACTION_ID,555) && EV(KR_REACTION_ON,i_t) && !EV(KR_REACTION_ON,i_f));
+          QCHECK(kh_route_reaction_target(g,&rc,nm,sizeof nm) && !strcmp(nm,"N_EX690_TT_TUTOR_RTN") && kh_route_command_name(g,31,nm,sizeof nm) && !strcmp(nm,"Defeat the Mysterious Man!") && !kh_route_command_name(g,32,nm,sizeof nm));
+          wr32(g,FCB+0xb28,t29_id(g,o2)); QCHECK(EV(KR_REACTION_ON,i_f) && !EV(KR_REACTION_ON,i_t));                              /* the same command on another object */
+          wr8(g,FCB+0xb45,8); QCHECK(!kh_route_reaction(g,&rc) && rc.offered && !rc.usable && !EV(KR_REACTION,-1) && !EV(KR_REACTION_ID,31) && !EV(KR_REACTION_ON,i_f));   /* being carried out */
+          wr8(g,FCB+0xb45,3); QCHECK(kh_route_reaction(g,&rc)); wr8(g,FCB+0xb45,4); QCHECK(!kh_route_reaction(g,&rc));
+          wr8(g,FCB+0xb45,0); wr16(g,FCB+0xb42,0); QCHECK(!kh_route_reaction(g,&rc) && !rc.offered); wr16(g,FCB+0xb42,31);
+          wr64(g,FCB+0xae0,0); QCHECK(!kh_route_reaction(g,&rc) && !rc.offered); wr64(g,FCB+0xae0,obj);
+          wr8(g,GS_BASE+0x717008,0xff); QCHECK(!kh_route_reaction(g,&rc) && !EV(KR_REACTION,-1)); wr8(g,GS_BASE+0x717008,2);
+          /* (review of task 31) the gates the exe's 0x3b2340 and 0x408520 read before the reaction button answers the entry: each one shut
+           * makes the offer "not answerable" with its reason; the conditions follow */
+          wr32(g,FCB+0xb28,t29_id(g,tobj)); QCHECK(kh_route_reaction(g,&rc) && rc.usable && !rc.closed && EV(KR_REACTION_ON,i_t));
+          wr64(g,FCB+0xae8,0); QCHECK(!kh_route_reaction(g,&rc) && rc.offered && rc.closed && strstr(rc.closed,"pad record") && !EV(KR_REACTION,-1) && !EV(KR_REACTION_ID,31) && !EV(KR_REACTION_ON,i_t)); wr64(g,FCB+0xae8,T);
+          wr8(g,FCB+0xb3c,0); QCHECK(!kh_route_reaction(g,&rc) && rc.offered && strstr(rc.closed,"[FC+0xb3c]") && !EV(KR_REACTION,-1)); wr8(g,FCB+0xb3c,3); QCHECK(kh_route_reaction(g,&rc));
+          wr32(g,GS_BASE+0x9ab580ull,0x800000); QCHECK(!kh_route_reaction(g,&rc) && strstr(rc.closed,"0x39a8c0") && !EV(KR_REACTION_ID,31));   /* progress flag 0x817 without 0x81c */
+          wr32(g,GS_BASE+0x9ab580ull,0x10800000); QCHECK(kh_route_reaction(g,&rc)); wr32(g,GS_BASE+0x9ab580ull,0x10000000|0x400000); QCHECK(kh_route_reaction(g,&rc)); wr32(g,GS_BASE+0x9ab580ull,0);
+          wr32(g,FCB+0x24,1); QCHECK(!kh_route_reaction(g,&rc) && strstr(rc.closed,"FC+0x24 bit 0")); wr32(g,FCB+0x24,2); QCHECK(!kh_route_reaction(g,&rc) && strstr(rc.closed,"FC+0x24 bit 1"));
+          wr32(g,FCB+0x24,0x40|0x4); QCHECK(kh_route_reaction(g,&rc)); wr32(g,FCB+0x24,0);
+          wr32(g,GS_BASE+0x2a10500ull,1); QCHECK(!kh_route_reaction(g,&rc) && strstr(rc.closed,"0x142a10500")); wr32(g,GS_BASE+0x2a10500ull,0);
+          wr8(g,FCB+0xb45,5); QCHECK(!kh_route_reaction(g,&rc) && strstr(rc.closed,"state byte")); wr8(g,FCB+0xb45,0); QCHECK(kh_route_reaction(g,&rc) && !rc.closed); }
+        /* e. objects by name: the list tobj -> o2 -> o3 */
+        { float nx=0,nz=0,nd=0;
+          wr64(g,GS_BASE+0x2a171c8ull,tobj); wr32(g,tobj+0xa90,t29_id(g,o2)); wr32(g,o2+0xa90,t29_id(g,o3)); wr32(g,o3+0xa90,0);
+          WF(tobj+0x670,-2891.0f); WF(tobj+0x678,-889.0f); WF(o2+0x670,100.0f); WF(o2+0x678,0.0f); WF(o3+0x670,0.0f); WF(o3+0x678,50.0f);
+          QCHECK(kh_route_objects_named(g,"N_EX690_TT_TUTOR_RTN",0,0,&nx,&nz,&nd)==1 && nx==-2891.0f && nz==-889.0f);
+          wr32(g,tobj+0x6a0,t29_id(g,o2)); WF(tobj+0x70,30); WF(tobj+0x78,40);
+          QCHECK(kh_route_objects_named(g,"N_EX690_TT_TUTOR_RTN",0,0,&nx,&nz,&nd)==1 && nx==30 && nz==40 && nd==50);
+          wr32(g,tobj+0x6a0,0);
+          QCHECK(kh_route_objects_named(g,"N_EX520_RTN",0,0,&nx,&nz,&nd)==2 && nx==0.0f && nz==50.0f && fabsf(nd-50.0f)<1e-4f && kh_route_objects_named(g,"N_EX520_RTN",90,0,&nx,&nz,&nd)==2 && nx==100.0f);
+          QCHECK(kh_route_objects_named(g,"N_EX520",0,0,&nx,&nz,&nd)==0 && kh_route_objects_named(g,"SAVE_POINT",0,0,NULL,NULL,NULL)==0);
+          wr8(g,GS_BASE+0x717008,0xff); QCHECK(kh_route_objects_named(g,"N_EX520_RTN",0,0,NULL,NULL,NULL)==-1); wr8(g,GS_BASE+0x717008,2); }
+        /* f. the lock-on: the player's target record */
+        { u64 rec=ga_calloc(1,16); u32 tid=0; QCHECK(!kh_route_lock_on(g,&tid) && !EV(KR_LOCK_ON,-1));
+          wr64(g,obj+0xdc8,rec); wr32(g,rec,2); wr32(g,rec+4,t29_id(g,tobj)); QCHECK(kh_route_lock_on(g,&tid) && tid==t29_id(g,tobj) && EV(KR_LOCK_ON,-1));
+          wr32(g,rec,1); QCHECK(!kh_route_lock_on(g,&tid) && tid==0); wr32(g,rec,2); wr32(g,rec+4,0x1234); QCHECK(!kh_route_lock_on(g,NULL));
+          wr32(g,rec+4,t29_id(g,tobj)); wr64(g,FCB+0xae0,0); QCHECK(!EV(KR_LOCK_ON,-1)); wr64(g,FCB+0xae0,obj); wr64(g,obj+0xdc8,0); ga_free(rec); }
+        /* g. a message window: a page, then a choice of two rows */
+        { u64 W=ga_calloc(1,0x600); KhMessageWindow mw; wr64(g,GS_BASE+0x2a16310ull,W);
+          QCHECK(!kh_route_message_window(g,&mw) && !EV(KR_MESSAGE_CHOICE,0));
+          wr32(g,W+0xa0,2); wr32(g,W+0x260,1); wr64(g,W+0x20,T+oP); wr64(g,W+0x28,T+oP+3);
+          QCHECK(kh_route_message_window(g,&mw) && mw.w==W && mw.mode==1 && mw.text==T+oP && mw.page==T+oP+3 && mw.rows==0 && mw.cursor==-1 && EV(KR_MESSAGE,-1) && !EV(KR_MESSAGE_CHOICE,0) && kh_route_cursor(g,KR_MESSAGE_CHOICE)==-1);
+          wr32(g,W+0x260,2); wr32(g,W+0x4c,2); wr32(g,W+0x40c,1); wr32(g,W+0x408,1);
+          QCHECK(kh_route_message_window(g,&mw) && mw.mode==2 && mw.rows==2 && mw.cursor==1 && mw.takes && EV(KR_MESSAGE_CHOICE,1) && !EV(KR_MESSAGE_CHOICE,0));
+          QCHECK(kh_route_cursor(g,KR_MESSAGE_CHOICE)==1 && kh_route_cursor_target(g,KR_MESSAGE_CHOICE,0)==0 && kh_route_cursor_target(g,KR_MESSAGE_CHOICE,1)==1 && kh_route_cursor_target(g,KR_MESSAGE_CHOICE,2)==-1);
+          wr32(g,W+0x408,2); QCHECK(kh_route_message_window(g,&mw) && !mw.takes && !EV(KR_MESSAGE_CHOICE,1) && kh_route_cursor(g,KR_MESSAGE_CHOICE)==-1); wr32(g,W+0x408,1);   /* answered */
+          wr32(g,W+0x40c,5); QCHECK(kh_route_message_window(g,&mw) && mw.cursor==-1 && !EV(KR_MESSAGE_CHOICE,1)); wr32(g,W+0x40c,0); QCHECK(EV(KR_MESSAGE_CHOICE,0));
+          wr32(g,W+0xa0,1); QCHECK(!kh_route_message_window(g,&mw) && !EV(KR_MESSAGE_CHOICE,0)); wr32(g,W+0xa0,2);
+          wr64(g,W+0x5c0,W); QCHECK(!kh_route_message_window(g,&mw)); wr64(g,W+0x5c0,0);
+          wr64(g,GS_BASE+0x2a16310ull,0); QCHECK(!kh_route_message_window(g,&mw)); ga_free(W); }
+        /* h. the system menu that runs and the camp menu's page */
+        { wr8(g,GS_BASE+0x9006b0,1); wr32(g,GS_BASE+0x900724,8); wr32(g,GS_BASE+0xbee64c,15); wr32(g,GS_BASE+0xbee650,1);
+          QCHECK(kh_route_menu_page(g)==15 && EV(KR_MENU_PAGE,15) && !EV(KR_MENU_PAGE,0) && EV(KR_MENU_ID,8) && !EV(KR_MENU_ID,50));
+          wr32(g,GS_BASE+0xbee650,0); QCHECK(kh_route_menu_page(g)==-1 && !EV(KR_MENU_PAGE,15)); wr32(g,GS_BASE+0xbee650,2); QCHECK(kh_route_menu_page(g)==-1); wr32(g,GS_BASE+0xbee650,1);
+          wr32(g,GS_BASE+0xbee64c,0); QCHECK(EV(KR_MENU_PAGE,0));
+          wr32(g,GS_BASE+0x900724,50); QCHECK(kh_route_menu_page(g)==-1 && EV(KR_MENU_ID,50) && !EV(KR_MENU_PAGE,0)); wr32(g,GS_BASE+0x900724,8);
+          wr8(g,GS_BASE+0x9006b0,0); QCHECK(kh_route_menu_page(g)==-1 && !EV(KR_MENU_ID,8)); }
+        /* h2. the texts a system menu looks up (the 0x3ad9a0 hook's note): one line per message id and (menu, camp page) while a menu
+         *     runs; bit 15 of the id is the same message; nothing while no menu runs; a new page, a new menu or a reopened one starts over */
+        { const char *last=NULL; u64 l0; kh_route_menu_text_test_reset();
+          wr8(g,GS_BASE+0x9006b0,0); l0=kh_route_menu_text_lines(&last); kh_route_menu_text_note(g,0x44d,T+oA); QCHECK(kh_route_menu_text_lines(NULL)==l0);
+          wr8(g,GS_BASE+0x9006b0,1); wr32(g,GS_BASE+0x900724,8); wr32(g,GS_BASE+0xbee64c,0);
+          kh_route_menu_text_note(g,0x44d,T+oA); QCHECK(kh_route_menu_text_lines(&last)==l0+1 && strstr(last,": menu 8 page 0: message 0x44d \"Defeat the Heartless!\"") && !strncmp(last,"kh: menu text: game frame ",26));
+          kh_route_menu_text_note(g,0x44d,T+oA); kh_route_menu_text_note(g,0x844d,T+oA); QCHECK(kh_route_menu_text_lines(NULL)==l0+1);
+          kh_route_menu_text_note(g,0x44f,T+oB); QCHECK(kh_route_menu_text_lines(&last)==l0+2 && strstr(last,"menu 8 page 0: message 0x44f \"Defeat the Mysterious Man!\""));
+          QCHECK(EV(KR_MENU_TEXT,0x44d) && EV(KR_MENU_TEXT,0x44f) && EV(KR_MENU_TEXT,0x844f) && !EV(KR_MENU_TEXT,0x44b));                   /* the condition `menu-text N` */
+          wr32(g,GS_BASE+0xbee64c,15); QCHECK(!EV(KR_MENU_TEXT,0x44d));                                                                      /* another page: not its notes */
+          kh_route_menu_text_note(g,0x44d,T+oA); QCHECK(kh_route_menu_text_lines(&last)==l0+3 && strstr(last,"menu 8 page 15: message 0x44d") && EV(KR_MENU_TEXT,0x44d) && !EV(KR_MENU_TEXT,0x44f));
+          wr8(g,GS_BASE+0x9006b0,0); QCHECK(!EV(KR_MENU_TEXT,0x44d)); wr8(g,GS_BASE+0x9006b0,1);
+          wr32(g,GS_BASE+0x900724,50); kh_route_menu_text_note(g,0x44d,T+oA); QCHECK(kh_route_menu_text_lines(&last)==l0+4 && strstr(last,"menu 50 page -1: message 0x44d"));   /* not the camp menu: no page */
+          kh_route_menu_text_note(g,0x44d,T+oA); QCHECK(kh_route_menu_text_lines(NULL)==l0+4);
+          wr8(g,GS_BASE+0x9006b0,0); kh_route_menu_text_note(g,0x44d,T+oA); wr8(g,GS_BASE+0x9006b0,1); kh_route_menu_text_note(g,0x44d,T+oA); QCHECK(kh_route_menu_text_lines(NULL)==l0+5);   /* reopened */
+          kh_route_menu_text_note(g,0x1234,0); QCHECK(kh_route_menu_text_lines(&last)==l0+6 && strstr(last,"message 0x1234 \"(no text: the lookup gave 0)\""));
+          for(int i=0;i<200;i++) kh_route_menu_text_note(g,0x2000+i,T+oA);                   /* 126 more fit (128 ids per page), then one line says so */
+          QCHECK(kh_route_menu_text_lines(&last)==l0+6+126 && strstr(last,"menu 50 page -1: more than 128 different messages; no more lines for this page"));
+          wr8(g,GS_BASE+0x9006b0,0); kh_route_menu_text_note(g,0x44d,T+oA); kh_route_menu_text_test_reset(); }
+        /* i. why START would not open the camp menu */
+        { char why[96]; u64 w=ga_calloc(1,0x6a8);
+          memset((void*)XL(g,RECS),0,0x180); wr32(g,GS_BASE+0x749804,0); wr64(g,GS_BASE+0x2a105d0ull,obj); wr32(g,GS_BASE+0x2a10504ull,0); wr32(g,GS_BASE+0x9ab580ull,0); wr32(g,GS_BASE+0x9ab584ull,0); wr64(g,GS_BASE+0x2a0d628ull,0);
+          QCHECK(!kh_route_camp_menu_closed(g,why,sizeof why) && why[0]==0 && !EV(KR_MENU_LOCKED,-1));
+          wr16(g,RECS+3*0x40,5); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"mission-record") && EV(KR_MENU_LOCKED,-1)); wr16(g,RECS+3*0x40,0);
+          wr32(g,GS_BASE+0x749804,0x2000000); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"bit-25")); wr32(g,GS_BASE+0x749804,0x1000000|0x4000000); QCHECK(!kh_route_camp_menu_closed(g,why,sizeof why)); wr32(g,GS_BASE+0x749804,0);
+          wr32(g,GS_BASE+0x9ab580ull,0x800000); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"save-flags") && EV(KR_MENU_LOCKED,-1));   /* progress flag 0x817 without 0x834: the prologue before its menu tutorial */
+          wr32(g,GS_BASE+0x9ab584ull,0x100000); QCHECK(!kh_route_camp_menu_closed(g,why,sizeof why) && !EV(KR_MENU_LOCKED,-1));
+          wr32(g,GS_BASE+0x9ab584ull,0x80000|0x200000); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why)); wr32(g,GS_BASE+0x9ab580ull,0x400000|0x1000000); QCHECK(!kh_route_camp_menu_closed(g,why,sizeof why));
+          wr32(g,GS_BASE+0x2a10504ull,4); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"0x142a10504")); wr32(g,GS_BASE+0x2a10504ull,0);
+          wr64(g,obj+0xd68,w); wr64(g,w+0x158,T); wr32(g,w+0x6a0,0); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"weapon-1"));
+          wr32(g,w+0x6a0,t29_id(g,w)); QCHECK(!kh_route_camp_menu_closed(g,why,sizeof why)); wr32(g,w+0x6a0,0); wr64(g,w+0x158,0); QCHECK(!kh_route_camp_menu_closed(g,why,sizeof why)); wr64(g,obj+0xd68,0);
+          wr32(g,obj+0xde0,0xc); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"form-12")); wr32(g,obj+0xde0,0);
+          wr32(g,obj+0x18c,0x4000); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"18c")); wr32(g,obj+0x18c,0x8000|0x2000); QCHECK(!kh_route_camp_menu_closed(g,why,sizeof why)); wr32(g,obj+0x18c,0);
+          wr64(g,GS_BASE+0x2a0d628ull,T); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"0x142a0d628")); wr64(g,GS_BASE+0x2a0d628ull,0);
+          wr64(g,GS_BASE+0x2a105d0ull,0); QCHECK(kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"no-player")); wr64(g,GS_BASE+0x2a105d0ull,obj); ga_free(w); }
+        /* j. the player's item slots: his equipment record (the id at sheet+0x250) */
+        { u64 rec=ga_calloc(1,0x114); int it[8],ar=-1,ac=-1; memset((void*)XL(g,SH),0,0x278); wr64(g,obj+0x5c0,SH); wr32(g,SH+0x250,t29_id(g,rec));
+          wr8(g,rec+0x10,1); wr8(g,rec+0x11,2); wr8(g,rec+0x12,3);
+          QCHECK(kh_route_item_slots(g,it,&ar,&ac)==3 && ar==1 && ac==2 && it[0]==0 && it[1]==0 && it[2]==0 && !EV(KR_ITEM_SLOT,1));
+          wr16(g,rec+0x34+2,1); wr16(g,rec+0x34+6,3); QCHECK(kh_route_item_slots(g,it,NULL,NULL)==3 && it[1]==1 && it[3]==0 && EV(KR_ITEM_SLOT,1) && !EV(KR_ITEM_SLOT,3));   /* the fourth word is no slot of his */
+          wr16(g,rec+0x34+4,3); QCHECK(EV(KR_ITEM_SLOT,3) && EV(KR_ITEM_SLOT,1) && !EV(KR_ITEM_SLOT,2));
+          wr32(g,SH+0x250,0); QCHECK(kh_route_item_slots(g,it,NULL,NULL)==-1 && EV(KR_ITEM_SLOT,1)==KR_UNREADABLE); wr32(g,SH+0x250,t29_id(g,rec));   /* review of task 31: unreadable, not "false" */
+          QCHECK(EV(KR_ITEM_SLOT,2)==0 && EV(KR_HP_BELOW_MAX,-1)==0 && EV(KR_MP_AT_MOST,-1)==0 && EV(KR_HP_AT_MOST,0)==1);                  /* read: a real 0 / 1 */
+          wr64(g,obj+0x5c0,0); QCHECK(kh_route_item_slots(g,it,NULL,NULL)==-1);
+          QCHECK(EV(KR_ITEM_SLOT,1)==KR_UNREADABLE && EV(KR_HP_BELOW_MAX,-1)==KR_UNREADABLE && EV(KR_MP_BELOW_MAX,-1)==KR_UNREADABLE && EV(KR_HP_AT_MOST,20)==KR_UNREADABLE &&
+                 EV(KR_MP_AT_MOST,20)==KR_UNREADABLE && EV(KR_COMMAND_HAS,3)==KR_UNREADABLE && EV(KR_COMMAND_ROW,0)==KR_UNREADABLE && EV(KR_COMMAND_ID,3)==KR_UNREADABLE && EV(KR_COMMAND_DEPTH,0)==1);
+          { char sum[1100]; kh_route_state_summary(g,1000,sum,sizeof sum); QCHECK(strstr(sum," player=none item-slots=unreadable ")!=NULL);
+            wr64(g,obj+0x5c0,SH); wr16(g,rec+0x34+2,1); kh_route_state_summary(g,1000,sum,sizeof sum); QCHECK(strstr(sum," item-slots=3:0,1,3 ")!=NULL); wr64(g,obj+0x5c0,0); }
+          ga_free(rec); }
+        /* j2. the save's progress flags (N = world << 10 | index) and menu flags: 0x834 = TT #52 is bit 20 of [0x1409ab584] (as the camp
+         *     menu gate above reads it), 0x84a = TT #74 bit 10 of [0x1409ab588], 0x0c00 = DI #0 bit 0 of [0x1409ab5a0]; menu flag 0x70 = bit 16
+         *     of [0x1409abc4c] (the Items row), 0x72 bit 18 */
+        { memset((void*)XL(g,GS_BASE+0x9ab540ull),0,0x400); memset((void*)XL(g,GS_BASE+0x9abc40ull),0,0x20);
+          QCHECK(kh_route_progress_flag(g,0x834)==0 && !EV(KR_PROGRESS_FLAG,0x834) && kh_route_menu_flag(g,0x70)==0 && !EV(KR_MENU_FLAG,0x70));
+          wr32(g,GS_BASE+0x9ab584ull,0x100000); QCHECK(EV(KR_PROGRESS_FLAG,0x834) && !EV(KR_PROGRESS_FLAG,0x84a) && !EV(KR_PROGRESS_FLAG,0x814) && !EV(KR_PROGRESS_FLAG,0x434) && !EV(KR_PROGRESS_FLAG,0xc14));
+          wr32(g,GS_BASE+0x9ab584ull,0x100400); QCHECK(!EV(KR_PROGRESS_FLAG,0x84a) && EV(KR_PROGRESS_FLAG,0x82a) && EV(KR_PROGRESS_FLAG,0x834));
+          wr32(g,GS_BASE+0x9ab588ull,0x400); QCHECK(EV(KR_PROGRESS_FLAG,0x84a) && EV(KR_PROGRESS_FLAG,0x834) && !EV(KR_PROGRESS_FLAG,0x849));
+          wr32(g,GS_BASE+0x9ab5a0ull,1); QCHECK(EV(KR_PROGRESS_FLAG,0xc00) && !EV(KR_PROGRESS_FLAG,0x800) && !EV(KR_PROGRESS_FLAG,0x1000));
+          wr32(g,GS_BASE+0x9ab540ull,1); QCHECK(EV(KR_PROGRESS_FLAG,0) && !EV(KR_PROGRESS_FLAG,1));
+          { char why[96]; wr32(g,GS_BASE+0x9ab580ull,0x800000); wr32(g,GS_BASE+0x9ab584ull,0); QCHECK(EV(KR_PROGRESS_FLAG,0x817) && kh_route_camp_menu_closed(g,why,sizeof why) && strstr(why,"save-flags"));
+            wr32(g,GS_BASE+0x9ab580ull,0); }                                                      /* the gate reads the same bits */
+          wr32(g,GS_BASE+0x9abc4cull,0x10000); QCHECK(EV(KR_MENU_FLAG,0x70) && !EV(KR_MENU_FLAG,0x72) && !EV(KR_MENU_FLAG,0x50) && !EV(KR_MENU_FLAG,0x71) && kh_route_menu_flag(g,0x70)==1);
+          wr32(g,GS_BASE+0x9abc4cull,0x50000); QCHECK(EV(KR_MENU_FLAG,0x72) && EV(KR_MENU_FLAG,0x70)); wr32(g,GS_BASE+0x9abc40ull,0x80000000u); QCHECK(EV(KR_MENU_FLAG,31) && !EV(KR_MENU_FLAG,0));
+          QCHECK(kh_route_progress_flag(g,-1)==-1 && kh_route_progress_flag(g,0x8000)==-1 && kh_route_menu_flag(g,256)==-1); }
+        /* k. the INFORMATION bar's note (what the 0x17b710 hook does before it passes the call on) */
+        { int last=-2; u64 n0=kh_route_information_shown(&last); kh_route_information_note(g,T+oB); QCHECK(kh_route_information_shown(&last)==n0+1 && last==0x3f5c);
+          kh_route_information_note(g,T+oB+2); QCHECK(kh_route_information_shown(&last)==n0+2 && last==-1);
+          /* (review of task 31) a text two ids share (0x3f56 = 0x3f59, as in msg/us/eh.bar): without the game's lookup both are named
+           * and none is claimed; with a lookup of 0x3f59 in the same frame on this thread that gave this pointer, 0x3f59 is the id */
+          int ids[8]; QCHECK(kh_route_message_ids(g,T+oA,ids,8)==2 && ids[0]==0x3f56 && ids[1]==0x3f59 && kh_route_message_ids(g,T+oB,ids,8)==1 && ids[0]==0x3f5c && kh_route_message_ids(g,T+oB+1,ids,8)==0);
+          kh_route_message_lookup_note(0x3f5c,T+oB); kh_route_information_note(g,T+oA);                                   /* the last lookup gave another pointer */
+          QCHECK(kh_route_information_shown(&last)==n0+3 && last==-1 && strstr(kh_route_information_line(),"\"Defeat the Heartless!\" (message 0x3f56 = 0x3f59: the text of each of these ids; the game's lookup was not seen"));
+          kh_route_message_lookup_note(0x3f59,T+oA); kh_route_information_note(g,T+oA);
+          QCHECK(kh_route_information_shown(&last)==n0+4 && last==0x3f59 && strstr(kh_route_information_line(),"\"Defeat the Heartless!\" (message 0x3f59, the id the game looked up; the same text is message 0x3f56 = 0x3f59)"));
+          kh_route_message_lookup_note(0x8000|0x3f56,T+oA); kh_route_information_note(g,T+oA); QCHECK(kh_route_information_shown(&last)==n0+5 && last==0x3f56);   /* bit 15: the same id */
+          kh_route_message_lookup_note(0x3f5c,T+oB); kh_route_information_note(g,T+oB); QCHECK(kh_route_information_shown(&last)==n0+6 && last==0x3f5c && strstr(kh_route_information_line(),"\"Defeat the Mysterious Man!\" (message 0x3f5c)"));
+          kh_route_message_lookup_note(-1,0); }
+#undef EV
+#undef WF
+        for(size_t i=0;i<sizeof R/sizeof *R;i++){ memcpy((void*)XL(g,GS_BASE+R[i].a),sv[i],R[i].n); free(sv[i]); }
+        ga_free(T); ga_free(M); ga_free(H); ga_free(obj); ga_free(tobj); ga_free(o2); ga_free(o3); ga_free(E1); ga_free(E2); ga_free(C);
+        kh_route_objective_test_reset(); kh_route_message_test_reset(); kh_route_state_test_reset();
+    }
+    if(sv_env) setenv("KHNMC_ROUTE_DIFFICULTY",sv_envv,1);
+    kh_input_load(g,getenv("KHNMC_INPUT_SCRIPT"));
+    fprintf(stderr,"kh: input route Q31 selftest: %d checks, %d failures\n",checks,fails);
+#undef QCHECK
+    return fails;
+}
+
+/* ---- task 33: the debug warp steps (`@warp`, `@warp list`; the warp itself is runtime/warp.c, tested there) ---------------------
+ * Here: the route lines, the step's hand-over (met when the warp reached the field, one list entry after the other), the route report's
+ * `debug warps`, the named fatal of a single warp that fails, the end of a list that stops (exit 6) and the load errors. */
+static int w33_field, w33_busy, w33_place_w=0x12, w33_place_r=2, w33_req, w33_stuck_from=1000000;
+static int w33_cond(KCtx *g,int kind,u64 n){ (void)g; (void)n; return kind==KR_FIELD?w33_field:0; }
+static int w33_jbusy(KCtx *g){ (void)g; return w33_busy; }
+static int w33_place(KCtx *g,int *w,int *r){ (void)g; *w=w33_place_w; *r=w33_place_r; return 1; }
+static void w33_request(KCtx *g,const u8 rec[10]){ (void)g; w33_req++; w33_busy=1; if(w33_req<w33_stuck_from){ w33_place_w=rec[0]; w33_place_r=rec[1]; } }
+/* a game that carries out every jump at once: the jump task appears with the request and is gone at the next frame; the field is
+ * always up, except after the w33_stuck_from-th request (that room never comes back) */
+static void w33_tick(KCtx *g,u64 n){ route_tick(g,n); if(w33_busy) w33_busy=0; w33_field=w33_req<w33_stuck_from; }
+static void w33_run(KCtx *g,u64 n0,u64 n1){ for(u64 n=n0;n<=n1;n++) w33_tick(g,n); }
+static void w33_body(void){ kh_input_load(t_g,t_child_path); w33_run(t_g,1,t_fatal_ticks); _exit(0); }
+int kh_input_route33_selftest(KCtx *g){
+    int checks=0,fails=0; t_g=g;
+#define WCHECK(c) do{ checks++; if(!(c)){ fails++; fprintf(stderr,"input route S33 selftest FAIL: %s (line %d)\n",#c,__LINE__); } }while(0)
+    char *sv_env=getenv("KHNMC_ROUTE_DIFFICULTY"); char sv_envv[16]=""; if(sv_env) snprintf(sv_envv,sizeof sv_envv,"%s",sv_env); unsetenv("KHNMC_ROUTE_DIFFICULTY");
+    KhWarpProbe fp={w33_cond,w33_jbusy,w33_place,w33_request}; kh_warp_set_probe(&fp);
+    WCHECK(t_load(g,"@save-menu\n") && nsteps==1 && steps[0].open_save_menu && steps[0].c.kind==KR_FIELD);
+    /* 1. a single warp: parsed, met when the field has stayed up `settle` frames in the new room, counted in the report */
+    WCHECK(t_load(g,"@timeout 500\n@warp mu 13 door 1 map 0x4f settle 5\n+1 +1 A\n") && nsteps==1 && steps[0].type==ST_WARP && steps[0].nwarp==1 &&
+           steps[0].warp[0].world==8 && steps[0].warp[0].room==13 && steps[0].warp[0].door==1 && steps[0].warp[0].prog[0]==0x4f && steps[0].warp[0].prog[1]==0xffff &&
+           steps[0].settle==5 && steps[0].timeout==500 && steps[0].nrel==1);
+    WCHECK(t_load(g,"@warp lk 3\n") && steps[0].settle==KH_WARP_SETTLE_DEFAULT && steps[0].timeout==3600);
+    w33_req=0; w33_busy=0; w33_field=1; w33_place_w=0x12; w33_place_r=2; w33_stuck_from=1000000;
+    t_load(g,"@warp mu 13 settle 5\n+1 +1 A\n"); u64 rq0=kh_warp_count();
+    w33_run(g,1,4); WCHECK(w33_req==0 && !steps[0].met);                       /* 5 safe frames before the request */
+    w33_run(g,5,5); WCHECK(w33_req==1 && w33_place_w==8 && w33_place_r==13);
+    w33_run(g,6,40); WCHECK(steps[0].met>0 && route_done && kh_warp_count()==rq0+1);
+    { FILE *f=kh_tmpfile(); if(f){ route_report(f); rewind(f); char l[2048]=""; size_t nr=fread(l,1,sizeof l-1,f); l[nr]=0; fclose(f);
+        WCHECK(strstr(l,"L1:warp=") && strstr(l,"debug warps ") && strstr(l,"this room loads from this state, not that the game reaches it")); }
+      else kh_selftest_not_run("input route S33","route report into a temp file",1); }
+    /* a route without a warp says nothing about warps */
+    WCHECK(t_load(g,"@wait field\n")); { FILE *f=kh_tmpfile(); if(f){ route_report(f); rewind(f); char l[2048]=""; size_t nr=fread(l,1,sizeof l-1,f); l[nr]=0; fclose(f); WCHECK(!strstr(l,"debug warps")); } }
+    /* 2. the list: relative to the route file, every entry in turn, the step met after the last */
+    char lp[KH_TMP_MAX]; kh_tmp_path(lp,sizeof lp,"khnmc-r33list-XXXXXX"); int fd=mkstemp(lp); WCHECK(fd>=0);
+    if(fd>=0){ const char *txt="mu 12\nmu 13 map 0x4f btl 0x4f evt 0x4f\n# a comment\nlm 3\n"; WCHECK(write(fd,txt,strlen(txt))==(ssize_t)strlen(txt)); close(fd); }
+    const char *base=strrchr(lp,'/'); base=base?base+1:lp;
+    char rt[600]; snprintf(rt,sizeof rt,"@warp list %s settle 4 timeout 200\n@warp eh 2 settle 2\n",base);
+    w33_req=0; w33_busy=0; w33_field=1; w33_place_w=0x12; w33_place_r=2; w33_stuck_from=1000000;
+    WCHECK(t_load(g,rt) && nsteps==2 && steps[0].type==ST_WARPLIST && steps[0].nwarp==3 && steps[0].settle==4 && steps[0].timeout==200 &&
+           steps[0].warp[1].prog[2]==0x4f && steps[0].warp[2].world==11 && steps[0].warp[2].line==4);
+    w33_run(g,1,200); WCHECK(w33_req==4 && steps[0].warp_i==3 && steps[0].met>0 && steps[1].met>steps[0].met && w33_place_w==0x12 && w33_place_r==2 && route_done);
+    /* 3. named fatals and the stop of a list, in a child */
+    if(kh_fork_ok()){
+        char o[32768];
+        w33_req=0; w33_busy=0; w33_field=1; w33_place_w=0x12; w33_place_r=2; w33_stuck_from=1;
+        t_fatal_txt="@warp mu 13 settle 3 timeout 40\n"; t_fatal_ticks=300;
+        WCHECK(t_child(w33_body,o,sizeof o)==3 && strstr(o,"route-warp-failed:") && strstr(o,"line 1 `@warp mu 13 settle 3 timeout 40`") && strstr(o,"JUMP-NOT-DONE"));
+        w33_req=0; w33_busy=0; w33_field=1; w33_place_w=0x12; w33_place_r=2; w33_stuck_from=2;   /* the second entry never comes back */
+        snprintf(rt,sizeof rt,"@warp list %s settle 3 timeout 40\n",lp); t_fatal_txt=rt; t_fatal_ticks=400;
+        int st=t_child(w33_body,o,sizeof o);
+        WCHECK(st==6 && strstr(o,"kh: warp: #1 result mu12 FIELD") && strstr(o,"kh: warp: #2 result mu13 JUMP-NOT-DONE") &&
+               strstr(o,"kh: warp: list stopped at entry 2 of 3 (list line 2 `mu 13 map 0x4f btl 0x4f evt 0x4f`)") && strstr(o,"the 1 entries after it are not warped in this run") &&
+               strstr(o,"ROUTE INCOMPLETE") && strstr(o,"debug warps 2 (field reached 1, jumped on by the room's own program 0, failed 1;"));
+        if(st!=6 || !strstr(o,"kh: warp: #2 result mu13")){ const char *k=strstr(o,"kh: warp:"); fprintf(stderr,"  list stop: status %d: %.1500s\n",st,k?k:o); }
+        static const struct { const char *txt, *msg; } bad[]={
+            {"@warp\n","line 1: @warp WORLD ROOM"}, {"@warp qq 1\n","line 1: @warp: unknown world"}, {"@warp mu 99\n","line 1: @warp: the room is a number 0..63"},
+            {"@warp mu 1 speed 2\n","line 1: unknown option for @warp"}, {"@warp list\n","line 1: @warp list FILE"}, {"@warp list khnmc-no-such-list.txt\n","cannot open the warp list"},
+            {"@warp list x settle\n","line 1: @warp list: settle and timeout take a number"}, {"@warp list x color 2\n","line 1: unknown option for @warp list"},
+            {"@warp mu 1\n+0 +1 A\n","line 2: +A +B BUTTONS"},
+        };
+        for(size_t i=0;i<sizeof bad/sizeof *bad;i++){ t_fatal_txt=bad[i].txt; t_fatal_ticks=1;
+            int s2=t_child(w33_body,o,sizeof o); WCHECK(s2==3 && strstr(o,"scripted XInput: ") && strstr(o,bad[i].msg)); if(s2!=3||!strstr(o,bad[i].msg)) fprintf(stderr,"  case %zu: status %d: %.300s\n",i,s2,o); }
+    } else kh_selftest_not_run("input route S33","@warp fatals and the stop of a list (in a child)",11);
+    if(fd>=0) unlink(lp);
+    kh_warp_set_probe(NULL);
+    kh_input_load(g,NULL);
+    if(sv_env) setenv("KHNMC_ROUTE_DIFFICULTY",sv_envv,1);
+    kh_input_load(g,getenv("KHNMC_INPUT_SCRIPT"));
+    fprintf(stderr,"kh: input route S33 selftest: %d checks, %d failures\n",checks,fails);
+#undef WCHECK
+    return fails;
+}
+
+#include "rewind.h"
+void kh_rewind_input(KhRecords *r){
+    KH_RECORD(r,game_frames);
+    KH_RECORD(r,script_chord);
+    KH_RECORD(r,script_pressed);
+    KH_RECORD(r,consume_sticks);
+    if(r->loading) host_chord=host_click=0;
+    KH_RECORD(r,last_pad);
+    KH_RECORD(r,packet);
+    KH_RECORD(r,route_pad);
+    KH_RECORD(r,step_base);
+    KH_RECORD(r,cur_step);
+    KH_RECORD(r,step_phase);
+    KH_RECORD(r,step_t0);
+    KH_RECORD(r,step_anchor);
+    KH_RECORD(r,route_done);
+    KH_RECORD(r,sel_from);
+    KH_RECORD(r,sel_until);
+    KH_RECORD(r,sel_dir);
+    KH_RECORD(r,sel_v0);
+    KH_RECORD(r,goto_best);
+    KH_RECORD(r,goto_d);
+    KH_RECORD(r,goto_x);
+    KH_RECORD(r,goto_z);
+    KH_RECORD(r,goto_cam);
+    KH_RECORD(r,goto_tx);
+    KH_RECORD(r,goto_tz);
+    KH_RECORD(r,goto_best_at);
+    KH_RECORD(r,goto_seen);
+    KH_RECORD(r,goto_have_cam);
+    KH_RECORD(r,goto_lx);
+    KH_RECORD(r,goto_ly);
+    KH_RECORD(r,fight_a);
+    KH_RECORD(r,fight_enemies);
+    KH_RECORD(r,fight_presses);
+    KH_RECORD(r,fight_pages);
+    KH_RECORD(r,skip_btn);
+    KH_RECORD(r,skip_hold);
+    KH_RECORD(r,skip_gap);
+    KH_RECORD(r,skip_starts);
+    KH_RECORD(r,skip_skips);
+    KH_RECORD(r,skip_moves);
+    KH_RECORD(r,skip_pages);
+    KH_RECORD(r,talk_run);
+    KH_RECORD(r,talk_presses);
+    KH_RECORD(r,talk_msg);
+    KH_RECORD(r,goto_noobj);
+    KH_RECORD(r,react_presses);
+    KH_RECORD(r,react_seen);
+    KH_RECORD(r,goto_ox);
+    KH_RECORD(r,goto_oz);
+    KH_RECORD(r,react_landing);
+    KH_RECORD(r,react_open);
+    KH_RECORD(r,react_shut);
+    static char reason[160];
+    if(!r->loading){
+        if(react_why && strlen(react_why)>=sizeof reason) kh_fatal(NULL,"savestate-input-reaction-name");
+        char copy[sizeof reason]={0};
+        if(react_why) strcpy(copy,react_why);
+        memcpy(reason,copy,sizeof reason);
+    }
+    KH_RECORD(r,reason);
+    if(r->loading) react_why=*reason?reason:NULL;
+    KH_RECORD(r,warp_watching);
+    KH_RECORD(r,warp_seq);
+    KH_RECORD(r,last_script_frame);
+    KH_RECORD(r,hold_shift);
+    KH_RECORD(r,hold_released);
+    KH_RECORD(r,clock_sf0);
+    KH_RECORD(r,clock_gf0);
+    KH_RECORD(r,host_pad_on);
+    pthread_mutex_lock(&input_lock);
+    ScriptPad physical=host_pad;
+    KH_RECORD(r,host_pad);
+    KH_RECORD(r,host_latched);
+    if(r->loading) host_face_press_count=0;
+    if(r->loading && host_pad_on && kh_theater_active()){
+        /* The controller can have released Confirm while the scene played. */
+        host_pad=physical;
+        host_latched=0;
+    }
+    pthread_mutex_unlock(&input_lock);
+    for(size_t i=0;i<nsteps;i++){
+        Step *s=&steps[i];
+        KH_RECORD(r,s->started); KH_RECORD(r,s->met); KH_RECORD(r,s->waited); KH_RECORD(r,s->warp_i);
+    }
+}

@@ -1,0 +1,10 @@
+/art/
+/docs
+/fl/*
+!/fl/Makefile
+!/fl/runtime/
+/fl/runtime/**/*.orig
+/proof/*
+!/proof/*.c
+!/proof/*.py
+__pycache__/
