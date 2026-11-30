@@ -9,6 +9,8 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from compact_arena_mesh import compact_skin
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT.parent / project / "tools") for project in
                ("rmc-arena-roster", "rmc-arena-model-review")]
@@ -316,17 +318,28 @@ def write_solo_looks(assets, output, body, model):
         copytree(assets / remastered / hooded, output / remastered / f"{name}.a.us", dirs_exist_ok=True)
 
 
+def compact_watch_mesh(assets, body):
+    fit.load_riku()
+    look = fit.rig.Archive((assets / "obj/AR_RIKU.mdlx").read_bytes())
+    look.members[4] = compact_skin(fit, "Riku", fit.rig.Model(look.members[4]))
+    return bind_solo_skin(look, body, fit.rig.Model(body.members[4]), "player", 2).members[4]
+
+
 def write_watch_looks(assets, output, body):
     remastered = Path("remastered/obj")
     hooded = "AR_N_EX940_BTL"
     ally = (assets / "obj/AG_N_EX940_BTL.mdlx").read_bytes()
     controller = next(row for row in members(ally) if row[0] == 3)
+    # The full Riku mesh can exhaust native render buffers alongside Kairi's player mesh.
+    compact = compact_watch_mesh(assets, body)
     for suffix in ("", "_KH2", "_HOODED", "_DARK"):
         name = f"AG_SOLO_RIKU{suffix}"
         source = hooded if suffix == "_HOODED" else f"AR_SOLO_RIKU{suffix}"
         source_root = assets if suffix == "_HOODED" else output
         mesh = body.write() if suffix == "_HOODED" else (output / "obj" / f"{source}.mdlx").read_bytes()
         rows = members(mesh)
+        if suffix in ("", "_DARK"):
+            rows = [(kind, key, compact if kind == 4 else data) for kind, key, data in rows]
         companion = archive([*rows, controller])
         assert members(companion)[:-1] == rows
         (output / "obj" / f"{name}.mdlx").write_bytes(companion)
