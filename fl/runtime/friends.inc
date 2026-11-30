@@ -36,7 +36,8 @@ static int friends_load(KCtx *g, int track){
     if(ok) for(size_t i=0;i<size;i++) hash=(hash^data[i])*1099511628211ull;
     u64 expected=kairi?(size==KAIRI_COMBO_V1_SIZE?KAIRI_COMBO_V1_FNV:KAIRI_COMBO_FNV):
                  axel?0x242cf003454d08eull:0x9ea044a5be8ae84eull;
-    if(!ok || hash!=expected || !(base>=GS_BASE && base-GS_BASE<=0x80000000u-size)){
+    int grip_pack=kairi && size==KAIRI_COMBO_SIZE && hash==KAIRI_COMBO_GRIP_FNV;
+    if(!ok || (hash!=expected && !grip_pack) || !(base>=GS_BASE && base-GS_BASE<=0x80000000u-size)){
         if(base) ga_free(base);
         return 0;
     }
