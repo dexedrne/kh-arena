@@ -2,6 +2,8 @@
 
 The design target is for Roxas, Xion, Sora, Kairi, Riku, and Axel to feel and play the same in campaign and Arena wherever those fighters are supported. Match settings can change starting HP, time, and competitive damage. Keep the core move timings, input behavior, and animation identity consistent. Riku appearances are meant to share one moveset. Kairi and Riku have no Drive Forms. Roster availability varies by mode and installed packs.
 
+See the [Arena backlog](BACKLOG.md) for the verification checklist and open gameplay work.
+
 ## Start here
 
 | Area | Source |

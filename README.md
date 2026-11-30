@@ -4,6 +4,8 @@ Friends May Cry Arena is a work-in-progress combat sandbox for the KH2 Final Mix
 
 This private repository contains the Arena runtime source and tracked source scripts from snapshot `b6694c6`. [AGENTS.md](AGENTS.md) is the handoff for contributors and coding agents. [FORMS.md](FORMS.md) describes the controls, drills, and earlier Drive experiments. For current behavior, check the source.
 
+See the [Arena backlog](BACKLOG.md) for the verification checklist and open gameplay work.
+
 ## Related KH projects
 
 - [NMC Recomp / KH2 runtime](https://github.com/dexedrne/nmc-recomp)
