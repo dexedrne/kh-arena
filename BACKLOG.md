@@ -24,4 +24,4 @@ Use a short replay or log for every pass. Capture a front and side view for mode
 | Verified so far | Still open |
 | --- | --- |
 | Xion, Kairi, and Axel share the primary move-binding path across Friends and Arena. | Full move-by-move campaign comparison and Network Versus guest parity. |
-| Desktop CPU Watch loaded Kairi against the compact Riku and Dark Riku opponent models. | Visual inspection of the meshes and a full Network Versus and iPhone run. |
+| Desktop CPU Watch loaded and rendered Kairi against both compact opponent models. Riku and Dark Riku each retained the same 227-joint skeleton and material slots. The compact and previous silhouettes overlapped 97.5–98.1% across front and side idle, Crosscut contact, and Guard samples. | Full-clip rigging, grip, and recovery review across all appearances, plus Network Versus and iPhone runs. |
