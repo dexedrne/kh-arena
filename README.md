@@ -2,6 +2,8 @@
 
 Friends May Cry Arena is a work-in-progress PvP and practice mode for Kingdom Hearts II Final Mix. Open **Arena** from the title menu. **B** confirms and attacks. **A** cancels and jumps.
 
+For Steam KH2 on Windows, download the OpenKH build from the [Friends May Cry install page](https://github.com/dexedrne/friends-may-cry#install-with-openkh). The Windows mod source is in the [Friends May Cry repository](https://github.com/dexedrne/friends-may-cry/tree/main/pc/native).
+
 ## Play modes
 
 - **Network Versus** supports one-on-one matches with configurable HP up to 360, round timers, and rematches.
@@ -19,7 +21,7 @@ The latest Linux build passed **114 Arena checks**. Desktop replays loaded the c
 
 ## Build and contribute
 
-This private repo contains the Arena runtime source and build and replay scripts. Building requires a matching KH2 runtime workspace and generated inputs. Running requires your own supported KH2 Final Mix game files. Game data, compiled builds, and raw captures stay outside the repository. Start with the build instructions and standalone checks in the [contributor and agent handoff](AGENTS.md). The [controls and prototype notes](FORMS.md) document the drills and earlier Drive experiments.
+This repo contains the Arena runtime source and build and replay scripts. Building requires a matching KH2 runtime workspace and generated inputs. Running requires your own supported KH2 Final Mix game files. Game data, compiled builds, and raw captures stay outside the repository. Start with the build instructions and standalone checks in the [contributor and agent handoff](AGENTS.md). The [controls and prototype notes](FORMS.md) document the drills and earlier Drive experiments.
 
 ## Related KH projects
 
