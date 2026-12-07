@@ -2,7 +2,7 @@
 
 Friends May Cry Arena is a work-in-progress PvP and practice mode for Kingdom Hearts II Final Mix. Open **Arena** from the title menu. **B** confirms and attacks. **A** cancels and jumps.
 
-For Steam KH2 on Windows, download [OpenKH Arena Preview 49](https://github.com/dexedrne/friends-may-cry/releases/tag/v0.1.6-preview.49) and follow the [install guide](https://github.com/dexedrne/friends-may-cry#install-with-openkh). For Network Versus, both players use the same ZIP and the host runs the relay from that build. The Windows mod source is in the [Friends May Cry repository](https://github.com/dexedrne/friends-may-cry/tree/main/pc/native).
+For Steam KH2 on Windows, download [OpenKH Arena Preview 49](https://github.com/dexedrne/dexedrne.github.io/releases/tag/v0.1.6-preview.49) and follow the [install guide](https://dexedrne.github.io/friends-may-cry/#install-with-openkh). For Network Versus, both players use the same ZIP and the host runs the relay from that build.
 
 ## Play modes
 
