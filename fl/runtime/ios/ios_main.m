@@ -607,7 +607,7 @@ static void start_display_link(void){
         CADisplayLink *dl=[CADisplayLink displayLinkWithTarget:[KHDisplayTicker new] selector:@selector(tick:)];
         dl.preferredFrameRateRange=CAFrameRateRangeMake(60,60,60);
         [dl addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
-        /* review A41 (carbon 9): -[NSRunLoop run] is not guaranteed to return once the link is gone (Apple: the system may attach other
+        /* review A41 (verification): -[NSRunLoop run] is not guaranteed to return once the link is gone (Apple: the system may attach other
          * sources; it then BLOCKS in the run loop, it does not spin).  An explicit loop instead: the stop flag and CFRunLoopStop end it */
         while(!atomic_load(&display_link_stopped)&&[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate distantFuture]]){}
     }];
@@ -675,7 +675,7 @@ static void start_display_link(void){
     if(!_started){
         _started=YES;
         if(w<h) fprintf(stderr,"kh: ios: the first layout is portrait (%ux%u px): the game's screen follows it\n",w,h);
-        kh_present_note_drawable(w,h);                                 /* every app (review A41, carbon 11): KHNMC_SCREEN=layer needs only the size */
+        kh_present_note_drawable(w,h);                                 /* every app (review A41, verification): KHNMC_SCREEN=layer needs only the size */
         if(kh_present_built()) kh_present_set_layer((__bridge void *)_picture.layer,w,h);   /* before the game reads its screen size */
         fprintf(stderr,"kh: ios: game view %ux%u px (scale %.3f), layer %s; starting the game\n",w,h,_picture.contentScaleFactor,kh_present_built()?"handed to the runtime":"not used (no graphics backend in this app)");
         [self exportSafeArea];      /* before the game reads it (runtime/aspect.c: KHNMC_SAFE_TOP / _BOTTOM) */

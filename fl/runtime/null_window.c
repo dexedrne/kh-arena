@@ -146,7 +146,7 @@ void kh_seam_window_init(void){
 }
 /* the screen the seam reports (1920x1080 unless KHNMC_SCREEN); returns 1 when KHNMC_SCREEN set it */
 int kh_screen_size(int *w,int *h){ u32 size=atomic_load(&screen_pixels); if(w) *w=size&65535; if(h) *h=size>>16; return scr_set; }
-void kh_window_client_size(int *w,int *h){ if(scr_set){ kh_screen_size(w,h); return; } *w=win_w; *h=win_h; }      /* review A41 (opus 6): the form's ClientSize (GetClientRect's answer) for the PC's restore */
+void kh_window_client_size(int *w,int *h){ if(scr_set){ kh_screen_size(w,h); return; } *w=win_w; *h=win_h; }      /* review A41 (verification): the form's ClientSize (GetClientRect's answer) for the PC's restore */
 void kh_screen_check_counts(u64 *presents,u64 *bad);   /* runtime/aspect.c: the built size against the screen at each present */
 void kh_screen_report(FILE *f){
     if(!scr_set) return;

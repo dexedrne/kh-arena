@@ -447,7 +447,7 @@ static int h_swap(KCtx *g,u64 o,int s,const char *c){ if(common(g,s,c)) return 1
         if(__builtin_expect(hitch.want!=0,0)){ extern u64 kh_phase_field_cmds(void); pthread_mutex_lock(&hitch_m); hitch_step(&hitch,gfx_presents,kh_phase_field_cmds()!=0,kh_host_ns()); pthread_mutex_unlock(&hitch_m); }   /* TASK43: KHNMC_GFX_HITCH */
         if(gfx_presents%300==0) kh_gfx_tex_report(stderr);
         if(kh_gfx_vkd3d_on) kh_vkd3d_present(g,o,gfx_presents);            /* optional image dump of the buffer being presented */
-        else kh_app_null_present_park();                                      /* TASK41 / review A41 (opus 3): the game stalls at its frame boundary while the app is SUSPENDED (background); a resign alone is the PC's focus loss (the game runs on); no GPU here */
+        else kh_app_null_present_park();                                      /* TASK41 / review A41 (verification): the game stalls at its frame boundary while the app is SUSPENDED (background); a resign alone is the PC's focus loss (the game runs on); no GPU here */
         kh_screen_check_present(g,rd32(g,o+32),rd32(g,o+36),gfx_presents);  /* task 37 review: returns at once unless KHNMC_SCREEN is set */
         if(__builtin_expect(kh_aspect_log,0)) kh_aspect_note_present(g,gfx_presents);     /* task 37: GX size fields when they change */
         wr32(g,o+40,rd32(g,o+40)+1); SET_RAX(g,0); return 1;                 /* Present / Present1 */
@@ -815,7 +815,7 @@ int kh_gfx_selftest(KCtx *g){
         for(int i=0;ok&&i<64;i++) ok=rd8(g,bd+(u64)i)==(i<40?0x11:0);
         checks++; if(!ok){ fail++; fprintf(stderr,"kh: gfx selftest FAIL: D3D12SerializeRootSignature (null device): the blob is not the 40-byte descriptor followed by zeros\n"); }
         if(bd) ga_free(bd); if(b) ga_free(b); ga_free(d); ga_free(pp); }
-    /* TASK41 / review A41 (opus 3): the null backend's Present parks while the app is SUSPENDED (the game stalls at its frame boundary):
+    /* TASK41 / review A41 (verification): the null backend's Present parks while the app is SUSPENDED (the game stalls at its frame boundary):
      * suspended for 120 ms by another thread, Present returns only after that, one null park counted.  It does NOT park at the gate set
      * alone (a resign: Control Center, a call banner = the PC's focus loss, the game runs on); a thread clears that gate after 300 ms as a
      * safety net, and Present must return well before */

@@ -52,12 +52,12 @@ void kh_app_note_foreground_query(void){ atomic_fetch_add_explicit(&c_fg_other,1
 enum { RQ_SUSPEND=1, RQ_RESUME=2, RQ_AU_BEGAN=3, RQ_AU_ENDED=4 };
 enum { ST_ACTIVE, ST_RESIGNED, ST_SUSPENDED };
 /* deadline_ns: the earliest host time at which the caller can give up waiting (its post time + its bound in whole slices; a slice ends
- * only after LIFE_SLICE_MS of real time).  Before it the caller is certainly still inside its call (review A41, opus 1). */
+ * only after LIFE_SLICE_MS of real time).  Before it the caller is certainly still inside its call (review A41, verification). */
 typedef struct { int kind; unsigned bound_ms; u64 seq, epoch, deadline_ns; } LifeReq;
 #define LQ 16
 static pthread_mutex_t lm=PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t l_cv, l_done_cv, l_susp_cv; static pthread_once_t l_once=PTHREAD_ONCE_INIT;
 static LifeReq lq[LQ]; static int lqn, l_started, l_busy; static u64 l_seq, l_done; static int l_res[LQ];
-/* REVIEW A41 (opus 1): l_epoch moves, and the gate is set, under lm in every resign and suspend; the resume clears the gate under lm only
+/* REVIEW A41 (verification): l_epoch moves, and the gate is set, under lm in every resign and suspend; the resume clears the gate under lm only
  * when l_epoch still is the one it was posted with.  So a resume still running on the worker (its audio start can take long: a Bluetooth
  * route) never clears a gate that a later resign or suspend set. */
 static _Atomic u64 l_epoch;
@@ -97,7 +97,7 @@ int kh_cut_gate_end(u64 epoch){
 }
 static int (*au_start)(void)=kh_audio_out_start; static void (*au_stop)(void)=kh_audio_out_stop; static int (*au_running)(void)=kh_audio_ring_started;
 /* worker only.  au_pending: the device was running when a suspend or an audio-session interruption stopped it, and it has not been started
- * again since (review A41, opus 2 / carbon: it is only ever SET by a stop and cleared by a start that worked, so a second suspend before
+ * again since (review A41, verification: it is only ever SET by a stop and cleared by a start that worked, so a second suspend before
  * a real resume cannot lose it).  au_interrupted: an interruption began and has not ended. */
 static int au_pending, au_interrupted, shell_minimised;
 static int st_frames_clock=-1;                    /* selftest: stands for kh_vclock_on (-1 = the real one) */
@@ -122,7 +122,7 @@ static unsigned slices_of(unsigned ms){ unsigned n=ms/LIFE_SLICE_MS; return n?n:
 /* caller holds lm: the suspended state ends (the null Present goes on) */
 static void l_unsuspend_locked(void){ if(atomic_load(&l_suspended)){ atomic_store(&l_suspended,0); pthread_cond_broadcast(&l_susp_cv); } }
 
-/* REVIEW A41 (opus 3): the null backend's Present parks only while the app is SUSPENDED (sceneDidEnterBackground to the resume), never at
+/* REVIEW A41 (verification): the null backend's Present parks only while the app is SUSPENDED (sceneDidEnterBackground to the resume), never at
  * a resign alone.  A resign (Control Center, a call banner) is the PC's focus loss: the game runs on and reads neutral pads (null_window.c);
  * the null app has no GPU work to hold.  The vkd3d backend keeps the plan's gate at the resign ("Review c1/c2" item 2). */
 int  kh_app_suspended(void){ return atomic_load_explicit(&l_suspended,memory_order_relaxed); }
@@ -168,7 +168,7 @@ static int do_suspend(const LifeReq *rq){
         res|=KH_APP_NOT_QUIESCED; atomic_fetch_add(&c_q_not,1); kh_gfx_gate_hold_fence_signals(1); atomic_fetch_add(&c_hold,1);
         fprintf(stderr,"kh: app: suspend: suspend-not-quiesced: a submission was still admitted after %u ms; the queue drain, the slot fences and the pipeline-cache save are skipped; CPU fence signals held (counted)\n",slices_of(bound_ms*3/10)*LIFE_SLICE_MS);
     } else if(kh_host_ns()+(u64)LIFE_DRAIN_MARGIN_MS*1000000ull>=rq->deadline_ns){
-        /* REVIEW A41 (opus 1): this suspend waited behind another step (a resume's slow audio start) until its caller's bound had passed
+        /* REVIEW A41 (verification): this suspend waited behind another step (a resume's slow audio start) until its caller's bound had passed
          * or had less than LIFE_DRAIN_MARGIN_MS left: sceneDidEnterBackground may have returned, and Metal refuses GPU work from an app in the
          * background.  No drain Signal is made after the caller's return: the drain steps are skipped as for suspend-not-quiesced */
         res|=KH_APP_CALLER_GONE; atomic_fetch_add(&c_caller_gone,1); kh_gfx_gate_hold_fence_signals(1); atomic_fetch_add(&c_hold,1);
@@ -216,7 +216,7 @@ static int do_resume(const LifeReq *rq){
     kh_present_resume_all(); atomic_fetch_add(&c_present_resume,1);     /* only OUR swapchains; the game sees nothing */
     if(shell_minimised){ kh_shell_post(KH_SHELL_RESTORE); shell_minimised=0; restored=1; atomic_fetch_add(&c_res_posted,1); }
     int au_tried=au_pending; if(au_pending) au_restart("resume",&res);
-    /* REVIEW A41 (opus 1): the steps above can take long (the audio start).  The gate and the focus go back only if no resign or suspend
+    /* REVIEW A41 (verification): the steps above can take long (the audio start).  The gate and the focus go back only if no resign or suspend
      * came meanwhile: checked and done under lm, where every resign and suspend moves l_epoch and sets the gate */
     pthread_mutex_lock(&lm);
     int late=atomic_load(&l_epoch)!=rq->epoch;
@@ -229,7 +229,7 @@ static int do_resume(const LifeReq *rq){
             !au_tried?"as before (not stopped)":au_pending?"NOT restarted (pending)":"restarted",res);
     return res;
 }
-/* REVIEW A41 (opus 5): audio-session interruptions run here too, so the main thread never takes the CoreAudio lock or activates the
+/* REVIEW A41 (verification): audio-session interruptions run here too, so the main thread never takes the CoreAudio lock or activates the
  * session (AVAudioSession setActive: is synchronous; the worker may hold kh_ca_m inside a slow start) */
 static void do_audio_interruption(int began){
     if(began){ atomic_fetch_add(&c_int_began,1); au_interrupted=1; int now=au_stop_now(); if(now) atomic_fetch_add(&c_int_stop,1);
@@ -268,7 +268,7 @@ static u64 l_post_locked(int kind,unsigned bound_ms){
 static int post_wait(int kind,unsigned bound_ms,const char *what){
     pthread_once(&l_once,l_init); atomic_store(&life_used,1);
     pthread_mutex_lock(&lm);
-    if(kind==RQ_RESUME) atomic_store(&l_state,ST_ACTIVE);  /* review A41 (carbon 13): in call order, not after the wait (a later call on another thread wins) */
+    if(kind==RQ_RESUME) atomic_store(&l_state,ST_ACTIVE);  /* review A41 (verification): in call order, not after the wait (a later call on another thread wins) */
     u64 my=l_post_locked(kind,bound_ms);
     unsigned want=slices_of(bound_ms), expired=0;
     while(l_done<my){ struct timespec dl; kh_mono_deadline_ms(&dl,LIFE_SLICE_MS);
@@ -288,7 +288,7 @@ static int life_off(void){ const char *e=getenv("KHNMC_APP_LIFE"); if(e&&!strcmp
 void kh_app_will_resign_active(void){
     if(life_off()) return;
     atomic_store(&life_used,1); atomic_fetch_add(&c_resign,1);
-    pthread_mutex_lock(&lm);                               /* review A41 (opus 1): with the resume's check, under lm (held only briefly anywhere) */
+    pthread_mutex_lock(&lm);                               /* review A41 (verification): with the resume's check, under lm (held only briefly anywhere) */
     atomic_fetch_add(&l_epoch,1); kh_gfx_gate_set(); atomic_store(&life_inactive,1);
     if(atomic_load(&l_state)==ST_ACTIVE) atomic_store(&l_state,ST_RESIGNED);
     pthread_mutex_unlock(&lm);
@@ -306,7 +306,7 @@ int kh_app_resume(unsigned bound_ms){
     if(life_off()) return 0;
     return post_wait(RQ_RESUME,bound_ms,"resume");
 }
-/* review A41 (opus 5): an audio-session interruption began (1) or ended (0).  Posted to the life worker; returns at once (never waits) */
+/* review A41 (verification): an audio-session interruption began (1) or ended (0).  Posted to the life worker; returns at once (never waits) */
 void kh_app_audio_interruption(int began){
     if(life_off()) return;
     pthread_once(&l_once,l_init); atomic_store(&life_used,1);
@@ -320,7 +320,7 @@ static int test_parse(const char *s,u64 *n,unsigned *ms){
     if(!s||strncmp(s,"frame:",6)) return 1; s+=6; char *e; if(*s<'0'||*s>'9') return 1;
     unsigned long long a=strtoull(s,&e,10); if(*e!=':'||e[1]<'0'||e[1]>'9') return 1; unsigned long long b=strtoull(e+1,&e,10); if(*e) return 1;
     if(a<1||a>100000000ull||b>3600000ull) return 2; *n=a; *ms=(unsigned)b; return 0; }
-/* REVIEW A41 (opus 4): both triggers ASSERT what they are meant to show; a check that fails is the named fatal app-test-gate-failed /
+/* REVIEW A41 (verification): both triggers ASSERT what they are meant to show; a check that fails is the named fatal app-test-gate-failed /
  * app-test-suspend-failed (the route then FAILs).  The gate trigger runs a stuck-budget waiter behind the parked game: a host thread that
  * waits, with kh_cond_wait_stuck and the runtime's longest stuck budget (30 slices: bgload.c BG_LOCK_WAIT_MAX_S, vclock.c
  * VC_CLIENT_WAIT_S), for the game to make two more Presents; with the gate held longer than that budget it fires unless slices under the
@@ -479,7 +479,7 @@ void kh_app_report(FILE *f){
 
 /* ---- 5. selftest (every build: no device; the vkd3d parts of step 11 are tested in gfx_wrap.c / gfx_present.c) ---- */
 static _Atomic int st_starts, st_stops, st_start_rc, st_stop_sleep_ms, st_start_sleep_ms, st_running;
-/* the stand-in device follows its own start and stop (review A41, opus 2: a running() that never changed hid the lost restart) */
+/* the stand-in device follows its own start and stop (review A41, verification: a running() that never changed hid the lost restart) */
 static int st_start(void){ atomic_fetch_add(&st_starts,1); int ms=atomic_load(&st_start_sleep_ms); if(ms){ struct timespec ts={0,(long)ms*1000000L}; nanosleep(&ts,0); }
     int rc=atomic_load(&st_start_rc); if(!rc) atomic_store(&st_running,1); return rc; }
 static void st_stop(void){ atomic_fetch_add(&st_stops,1); int ms=atomic_load(&st_stop_sleep_ms); if(ms){ struct timespec ts={0,(long)ms*1000000L}; nanosleep(&ts,0); } atomic_store(&st_running,0); }
@@ -540,7 +540,7 @@ int kh_app_life_selftest(void){
       /* 3. the resume: presenters marked, the PC's restore, audio restarted, focus back, gate cleared */
       u64 pr0=atomic_load(&c_present_resume), rc0=kh_present_resume_calls(); r=kh_app_resume(3000);
       TA(r==0 && atomic_load(&st_starts)==1 && atomic_load(&c_present_resume)==pr0+1 && kh_shell_test_take()==KH_SHELL_RESTORE && !kh_gfx_gate_is_set() && kh_app_window_active());
-      TA(kh_present_resume_calls()==rc0+1); }                              /* review A41 (opus 4): the call itself, not only its counter here */
+      TA(kh_present_resume_calls()==rc0+1); }                              /* review A41 (verification): the call itself, not only its counter here */
     TCLEAN();
     /* 4. a device that does not start again: loud, counted, the result says so; the restart stays pending and the next resume tries
      *    again (review A41); and audio not running at the suspend, with nothing pending, is not restarted */
@@ -573,13 +573,13 @@ int kh_app_life_selftest(void){
       u64 u0=atomic_load(&c_unpaired); TA(kh_app_resume(2000)==KH_APP_NOT_SUSPENDED && atomic_load(&c_unpaired)==u0+1);
       atomic_store(&st_stop_sleep_ms,300); kh_app_will_resign_active(); TA(kh_app_suspend(50)==KH_APP_BOUND_EXPIRED); u64 sp0=atomic_load(&c_superseded);
       kh_app_resume(50); kh_app_will_resign_active();
-      /* review A41 (opus 2, carbon): a second suspend before a real resume finds the device already stopped: its restart stays pending,
+      /* review A41 (verification): a second suspend before a real resume finds the device already stopped: its restart stays pending,
        * and the resume after it starts the device (it used to be forgotten: no sound for the rest of the session) */
       int a2=atomic_load(&st_starts); TA(SUSP_OK(kh_app_suspend(2000)));
       TA(kh_app_resume(3000)==0); TA(atomic_load(&c_superseded)==sp0+1 && !kh_gfx_gate_is_set() && atomic_load(&st_starts)==a2+1 && atomic_load(&st_running)==1);
       atomic_store(&st_stop_sleep_ms,0); while(kh_shell_test_take()){} }
     TCLEAN();
-    /* 7b. review A41 (opus 1): a resign that arrives while a resume is inside its slow audio start (setActive on a Bluetooth route): that
+    /* 7b. review A41 (verification): a resign that arrives while a resume is inside its slow audio start (setActive on a Bluetooth route): that
      *     resume must not clear the gate the resign set (superseded DURING its steps, counted); the next resume clears it */
     { kh_app_will_resign_active(); TA(SUSP_OK(kh_app_suspend(2000))); atomic_store(&st_start_sleep_ms,300); u64 sl0=atomic_load(&c_superseded_late); int a0=atomic_load(&st_starts);
       TA(kh_app_resume(50)==KH_APP_BOUND_EXPIRED);                        /* the worker is inside the 300 ms start */
@@ -589,7 +589,7 @@ int kh_app_life_selftest(void){
       atomic_store(&st_start_sleep_ms,0);
       TA(kh_app_resume(3000)==0 && !kh_gfx_gate_is_set() && kh_app_window_active() && !kh_app_suspended() && atomic_load(&st_starts)==a0+1); while(kh_shell_test_take()){} }
     TCLEAN();
-    /* 7c. review A41 (opus 1): a suspend that waits behind a slow resume until its caller's bound has passed makes no drain Signal after
+    /* 7c. review A41 (verification): a suspend that waits behind a slow resume until its caller's bound has passed makes no drain Signal after
      *     its caller returned: suspend-caller-gone, the drain steps skipped, CPU fence signals held, the gate set; the next resume clears it */
     { kh_app_will_resign_active(); TA(SUSP_OK(kh_app_suspend(2000))); atomic_store(&st_start_sleep_ms,400);
       TA(kh_app_resume(50)==KH_APP_BOUND_EXPIRED);
@@ -599,7 +599,7 @@ int kh_app_life_selftest(void){
       TA(atomic_load(&c_drains)==d0 && atomic_load(&c_caller_gone)==g0+1 && atomic_load(&c_hold)==h0+1 && atomic_load(&c_pipecache)==pc0 && kh_gfx_gate_is_set());
       atomic_store(&st_start_sleep_ms,0); TA(kh_app_resume(3000)==0 && !kh_gfx_gate_is_set()); while(kh_shell_test_take()){} }
     TCLEAN();
-    /* 7d. review A41 (opus 5): audio-session interruptions run on the life worker (the shell only posts them): began stops the device,
+    /* 7d. review A41 (verification): audio-session interruptions run on the life worker (the shell only posts them): began stops the device,
      *     ended starts it again; a resume whose start fails while the interruption goes on is deferred (not a failure), its end starts it */
     { int a0=atomic_load(&st_starts), s0=atomic_load(&st_stops); atomic_store(&st_running,1);
       kh_app_audio_interruption(1); TA(st_wait_idle(3000)); TA(atomic_load(&st_stops)==s0+1 && atomic_load(&st_running)==0);
@@ -632,7 +632,7 @@ int kh_app_life_selftest(void){
       extern int kh_screen_size(int*,int*); int old[8]; uint32_t lw0=0,lh0=0; kh_present_layer_size(&lw0,&lh0);
       kh_screen_test_state(NULL,old); kh_present_test_layer_size(2670,1878); kh_screen_config("layer",NULL); int w=0,h=0, set=kh_screen_size(&w,&h);
       TA(set==1 && w==2670 && h==1878); kh_screen_test_state(old,NULL);
-      /* review A41 (carbon 11): the shell's size call of EVERY app (also without the graphics backend) is what KHNMC_SCREEN=layer reads */
+      /* review A41 (verification): the shell's size call of EVERY app (also without the graphics backend) is what KHNMC_SCREEN=layer reads */
       { uint32_t a=0,b=0; kh_present_test_layer_size(0,0); kh_present_note_drawable(2000,1000); TA(kh_present_layer_size(&a,&b)==1 && a==2000 && b==1000); }
       if(kh_fork_ok()){ FILE *tf=kh_tmpfile(); if(tf){ pid_t c=kh_fork(); if(c==0){ dup2(fileno(tf),2); kh_present_test_layer_size(0,0); kh_screen_config("layer",NULL); _exit(99); }
           int stt=0; if(c>0) waitpid(c,&stt,0); char out[2048]; rewind(tf); size_t k=fread(out,1,sizeof out-1,tf); out[k]=0; fclose(tf);

@@ -73,7 +73,7 @@ static _Atomic u64 sh_layer_calls, sh_size_calls, sh_size_zero; static _Atomic i
 static _Atomic u64 sh_layer_size; static _Atomic int sh_tick_mode=-1;
 int kh_present_layer_size(uint32_t *w,uint32_t *h){ u64 size=atomic_load(&sh_layer_size); u32 a=size>>32,b=(u32)size; if(w) *w=a; if(h) *h=b; return a&&b; }
 static void sh_note_layer(uint32_t w,uint32_t h){ if(w&&h){ atomic_store(&sh_layer_size,((u64)w<<32)|h); } }
-/* review A41 (carbon 11): the shell hands the drawable size over in EVERY app, also one without the graphics backend (then it has no layer
+/* review A41 (verification): the shell hands the drawable size over in EVERY app, also one without the graphics backend (then it has no layer
  * to hand over, and KHNMC_SCREEN=layer still sizes the game's screen from it).  No lock, no counter, no line */
 void kh_present_note_drawable(uint32_t w,uint32_t h){ sh_note_layer(w,h); }
 static void sh_resize(uint32_t w,uint32_t h){
@@ -123,7 +123,7 @@ void kh_gfx_gate_hold_fence_signals(int on){ atomic_store(&gate_hold_fences,on?1
 void kh_gfx_gate_note_queue_wait(void){ atomic_fetch_add(&gate_queue_waits,1); }
 u64  kh_gfx_gate_last_clear_ns(void){ return atomic_load(&gate_last_clear_ns); }
 uint64_t kh_gfx_gate_parks(void){ pthread_mutex_lock(&gate_m); u64 n=gate_parks; pthread_mutex_unlock(&gate_m); return n; }
-/* review A41 (opus 4): parks at the places whose name starts with prefix (the KHNMC_TEST_GATE route's check: "game queue:") */
+/* review A41 (verification): parks at the places whose name starts with prefix (the KHNMC_TEST_GATE route's check: "game queue:") */
 uint64_t kh_gfx_gate_parks_at(const char *prefix){ size_t l=strlen(prefix); u64 n=0; pthread_mutex_lock(&gate_m);
     for(int i=0;i<gate_nplace;i++) if(!strncmp(gate_place[i].where,prefix,l)) n+=gate_place[i].n; pthread_mutex_unlock(&gate_m); return n; }
 int  kh_gfx_gate_admitted(void){ pthread_mutex_lock(&gate_m); int n=gate_admitted; pthread_mutex_unlock(&gate_m); return n; }
@@ -628,7 +628,7 @@ static void settings(void){
 int kh_present_mode(void){ settings(); return pr_mode; }
 void kh_present_set_layer(void *layer,uint32_t w,uint32_t h){ atomic_fetch_add(&sh_layer_calls,1); sh_note_layer(w,h); pthread_mutex_lock(&pm_g); pr_layer=layer; if(w&&h){ pr_w=w; pr_h=h; } atomic_fetch_add(&pr_gen,1); pthread_mutex_unlock(&pm_g); }
 /* a 0x0 size is counted and ignored (the swapchain keeps its size; a zero-size drawable is what the surface reports, see swapchain_build) */
-/* review A41 (opus 7): the shell calls this at every layout pass and every activation; the swapchain is made stale only when the size
+/* review A41 (verification): the shell calls this at every layout pass and every activation; the swapchain is made stale only when the size
  * really changed (an unchanged size is counted, nothing else) */
 void kh_present_set_size(uint32_t w,uint32_t h){ atomic_fetch_add(&sh_size_calls,1); if(!w||!h){ atomic_fetch_add(&sh_size_zero,1); return; }
     sh_resize(w,h);
@@ -900,7 +900,7 @@ static int rect_is(u32 sw,u32 sh,u32 dx,u32 dy,u32 dw,u32 dh){ u32 r[6]; kh_pres
  * The caller starts the Present again from (a). */
 static void park_after_acquire(KhPresenter *p,PSlot *s,const char *where){
     atomic_fetch_add(&c_parked_acq,1); p->busy=0; pthread_mutex_unlock(&p->m);
-    /* task 39 (review c1/c2, carbon 7): the consumption is admitted at the gate; a gate set AGAIN between the park and the admission
+    /* task 39 (review c1/c2, verification): the consumption is admitted at the gate; a gate set AGAIN between the park and the admission
      * (a quick resume and a second background) parks again instead of submitting */
     for(;;){ kh_gfx_gate_park(where); pthread_mutex_lock(&p->m); if(slot_consume(p,s,"presenter: consume a parked acquire")) break; pthread_mutex_unlock(&p->m); }
     p->stale=1; p->stale_reason=RC_RESUME; pthread_mutex_unlock(&p->m);
@@ -1100,7 +1100,7 @@ uint64_t kh_present_rebuilds_after_resume(void){ return atomic_load(&c_rebuild[R
 int kh_present_quiesce_all_bounded(unsigned slices,unsigned slice_ms,unsigned *npres,unsigned *left){
     atomic_fetch_add(&c_quiesce_all,1); unsigned expired=0; int ok=1; *npres=0; *left=0;
     pthread_mutex_lock(&pres_list_m); *npres=(unsigned)n_pres_list;
-    /* review A41 (carbon 12): `slices` is the budget of ALL slots of all presenters together: once it is spent, every slot still pending is
+    /* review A41 (verification): `slices` is the budget of ALL slots of all presenters together: once it is spent, every slot still pending is
      * only polled (time-out 0) and counted, never waited for again */
     for(int i=0;i<n_pres_list;i++){ KhPresenter *p=pres_list[i]; pthread_mutex_lock(&p->m);
         for(int k=0;k<PSLOTS;k++){ PSlot *s=&p->slot[k];
@@ -1327,7 +1327,7 @@ int kh_present_test_pattern(KCtx *g,u64 gm,u64 fct,u64 q,u8 *out,double *dmax){
     kh_present_test_override(-1,0,0,0);
     return rc;
 }
-/* review A41 (carbon 12): a stand-in vkWaitForFences that never completes (the suspend drain's budget test) */
+/* review A41 (verification): a stand-in vkWaitForFences that never completes (the suspend drain's budget test) */
 static _Atomic int fq_timed, fq_polls;
 static VkResult VKAPI_PTR fq_wait(VkDevice d,uint32_t n,const VkFence *f,VkBool32 all,uint64_t to){ (void)d;(void)n;(void)f;(void)all;
     if(to){ atomic_fetch_add(&fq_timed,1); struct timespec ts={(time_t)(to/1000000000ull),(long)(to%1000000000ull)}; nanosleep(&ts,0); } else atomic_fetch_add(&fq_polls,1);
@@ -1342,7 +1342,7 @@ int kh_present_selftest(KCtx *g,u64 m,u64 dev,u64 q,u64 fct){
     long long live0[VKO_N]; for(int k=0;k<VKO_N;k++) live0[k]=atomic_load(&kh_vko_live[k]);
     u64 F0,S0,P0,R0,OK0,BAD0,PK0,RM0,Z0=atomic_load(&c_zero_size); kh_present_test_counters(&F0,&S0,&P0,&R0,&OK0,&BAD0,&PK0,&RM0);
     u64 shs0=atomic_load(&sh_size_calls), shsame0=atomic_load(&sh_size_same);   /* the size calls below are the test's, not the shell's */
-    /* 0. review A41 (carbon 12): the suspend drain's slot-fence wait spends its budget ONCE over all slots: a stand-in presenter whose
+    /* 0. review A41 (verification): the suspend drain's slot-fence wait spends its budget ONCE over all slots: a stand-in presenter whose
      *    slots are all pending, with fences that never complete, gets exactly `slices` timed waits, then only polls (time-out 0) */
     { static KhVk fv; memset(&fv,0,sizeof fv); fv.WaitForFences=fq_wait; KhPresenter *fp=calloc(1,sizeof *fp); TS(fp!=NULL);
       if(fp){ pthread_mutex_init(&fp->m,NULL); fp->vk=&fv; for(int k=0;k<PSLOTS;k++) fp->slot[k].pending=1;
@@ -1389,7 +1389,7 @@ int kh_present_selftest(KCtx *g,u64 m,u64 dev,u64 q,u64 fct){
       kh_present_set_size(160,120); for(int k=0;k<2;k++){ TS(pt_frame(&t,g,sc,1,-1,NULL)); TS(pt_cpu_check(t.si.pres,pat128,128,72,tm,tn,"after a size change",k)); }
       kh_present_test_counters(&x,&x,&x,&r1,&ok1,&bad1,&x,&x); u32 w,h,ni; kh_present_test_extent(t.si.pres,&w,&h,&ni);
       TS(r1==r0+1 && w==160 && h==120 && ok1==ok0+2 && bad1==bad0); TS(rect_is(160,120,0,15,160,90));    /* 16:9 into 4:3: letterbox 160x90 at y = 15 */
-      /* review A41 (opus 7): the same size again (a layout pass, an activation): counted, no rebuild */
+      /* review A41 (verification): the same size again (a layout pass, an activation): counted, no rebuild */
       u64 r2,ss0=atomic_load(&sh_size_same); kh_present_set_size(160,120); TS(pt_frame(&t,g,sc,1,-1,NULL)); TS(pt_cpu_check(t.si.pres,pat128,128,72,tm,tn,"after the same size again",0));
       kh_present_test_counters(&x,&x,&x,&r2,&x,&x,&x,&x); TS(r2==r1 && atomic_load(&sh_size_same)==ss0+1); }
     /* 5. the gate set right after a successful acquire, held 60 ms, cleared: the acquire is consumed, its semaphore made anew, the

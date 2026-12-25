@@ -1159,7 +1159,7 @@ static void census_text(char *b,size_t cap,ID3D12Device *dev){
 }
 static ID3D12Device *exit_stat_dev(void){ pthread_mutex_lock(&cen_m); ID3D12Device *d=cen_dev; pthread_mutex_unlock(&cen_m); return d; }   /* TASK43: MoltenVK's statistics at exit */
 static void census_line(FILE *f,const char *when){ char b[2048]; census_text(b,sizeof b,NULL); fprintf(f,"kh: gfx memory census (%s): %s\n",when,b); }
-/* ---- review X38 n=2 (IOS-GRAPHICS-PLAN step 5; skeptic correction 6): the gfx-memory-low soft stop -----------------------------------
+/* ---- review X38 n=2 (IOS-GRAPHICS-PLAN step 5; verification correction 6): the gfx-memory-low soft stop -----------------------------------
  * At every Present (kh_vkd3d_present: after the suspend gate, before the frame readback), where os_proc_available_memory exists (iOS):
  * below MEMLOW_MARGIN_MIB the run ends BY NAME instead of by a jetsam kill that leaves nothing: `kh: FATAL: gfx-memory-low: ...`, a
  * census line, then kh_exit_process(3), which writes every exit report (the census among them) and the status `exit 3`.  Elsewhere

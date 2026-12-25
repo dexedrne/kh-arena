@@ -69,7 +69,7 @@ void kh_shell_post(int req){
 }
 int kh_shell_test_take(void){ pthread_mutex_lock(&sm); int r=0; if(shell_qn){ r=shell_q[0]; for(int i=1;i<shell_qn;i++) shell_q[i-1]=shell_q[i]; shell_qn--; } pthread_mutex_unlock(&sm); return r; }   /* selftest */
 void kh_shell_counts(u64 *posted,u64 *minimised,u64 *restored,int *serving){ pthread_mutex_lock(&sm); *posted=shell_posted; *minimised=shell_minimised; *restored=shell_restored; *serving=shell_in_loop; pthread_mutex_unlock(&sm); }
-/* REVIEW A41 (opus 6): the PC's minimise and restore are the form's OnResize (IL 529, rva 0x389e1c), not suspend / resume alone:
+/* REVIEW A41 (verification): the PC's minimise and restore are the form's OnResize (IL 529, rva 0x389e1c), not suspend / resume alone:
  *   reason = GXDevice.getResizeReason()   (0x11c900: GX+0x430, bit 0 cleared by the read; GX = 0x1408a0970, the static of 0x11c150)
  *   reason 2: when ClientSize equals the frame buffer (getFrameBufferSize 0x11c0b0 = GX+0x438 / +0x43c, floats) the whole event is
  *             ignored, else reason = 100;

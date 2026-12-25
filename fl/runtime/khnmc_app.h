@@ -10,7 +10,7 @@
  *                                allowed at this point; what is in flight finishes; with the vkd3d backend the game's submitting threads
  *                                park at their next submission (the plan's gate, "Review c1/c2" item 2: the game stops while Control
  *                                Center is down, its sound plays on; NOT the PC's behaviour, an open owner decision in STATUS-A41.md).
- *                                The null backend does not park at a resign (review A41, opus 3): there it is exactly the PC's focus loss.
+ *                                The null backend does not park at a resign (review A41, verification): there it is exactly the PC's focus loss.
  *                                Focus loss as on the PC: GetForegroundWindow() is no longer the game's window, so the game's
  *                                own input update reads neutral pads (exe 0x105810 -> 0x134ff0; see app_life.c "the PC's focus loss").
  *   kh_app_suspend(bound_ms)     sceneDidEnterBackground: the plan's "Leaving" steps 2-7 on the life worker thread (gate quiesced; on every
