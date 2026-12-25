@@ -83,18 +83,10 @@ The prototypes used solo Arena hit resolution and HP. Shadow Counter tested Riku
 
 Both routes entered Practice through the title menu and spent three bars. Against Axel, Shadow Counter turned a four-damage strike into six after an evade. Light Chain turned a four-damage strike into eight and recovered six HP. The rule fixture also covers insufficient Drive, an expired stance, duplicate evade contacts, and chain timeouts.
 
-[Riku replay](proof/shadow-final/run.log) · [Kairi replay](proof/light-final/run.log) · [Rule fixture](proof/drive-rules.c)
+[Rule fixture](proof/drive-rules.c). The replay logs and pictures of these runs are not in this repo.
 
-To check the current behavior on Linux, run `python3 proof/drive-play.py Riku riku-base-recheck` or `python3 proof/drive-play.py Kairi kairi-base-recheck`. Use a fresh output name for each run. Each replay checks that the Drive command is inactive and L1 + Evade performs a regular evade.
-
-[Shadow Counter in-game](proof/shadow-counter-in-game.png) · [Light Chain in-game](proof/light-chain-in-game.png)
+To check the current behavior on Linux, in a workspace with the built game, run `python3 proof/drive-play.py Riku riku-base-recheck` or `python3 proof/drive-play.py Kairi kairi-base-recheck`. Use a fresh output name for each run. Each replay checks that the Drive command is inactive and L1 + Evade performs a regular evade.
 
 ## Prototype HUD
 
 The prototype banner showed time remaining and ended at expiry or when combat ended. Riku saw Counter ready after a successful evade and Counter landed when he spent the bonus. Kairi saw the current hit count and confirmation when a chain completed.
-
-[Counter ready](proof/shadow-counter-ready.png) · [Two hits queued](proof/light-chain-progress.png) · [Chain landed](proof/light-chain-landed.png)
-
-[Shadow Counter rendered activation](proof/shadow-hud-proof/run.log) · [Shadow Counter state transitions](proof/shadow-hud-null/run.log) · [Light Chain rendered replay](proof/light-hud-render/run.log)
-
-[Model repairs and pose comparisons](../rmc-arena-model-review/MODELS.md)

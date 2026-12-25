@@ -15,7 +15,7 @@ The goal is for each fighter to feel like the same character in Friends Are Ever
 - [ ] **Same matchup, both seats.** Run three games per seat with the same two fighters. Note openings that feel unreliable, dropped inputs, pushback, hitstun, camera behavior, and fight length. Compare those notes with the replay before changing frame data or damage.
 - [ ] **Practice and CPU sparring.** Check passive dummy, air reset, saved positions, and Guard and Reversal responses. Verify Hard, Expert, and Master use the same move rules as a player and leave punishable openings. Use Practice for combo measurements.
 - [ ] **Riku roster and forms.** Verify selection exposes one Riku moveset with an appearance choice. Keep Drive Forms disabled for Riku and Kairi. Test the supported Drive and dual-wield transitions for the other fighters. Identify what is needed for a standalone Sora slot and verify Sora’s existing actions wherever he is playable.
-- [ ] **Device pass.** Repeat the short controller and gameplay checks on Fold-chan. Check the bottom-right portrait and HP/MP readability, the opponent HP at the top, and the inputs needed to complete a match.
+- [ ] **Device pass.** Repeat the short controller and gameplay checks on an iPhone. Check the bottom-right portrait and HP/MP readability, the opponent HP at the top, and the inputs needed to complete a match.
 
 ## Verification notes
 
@@ -24,6 +24,6 @@ Use a short replay or log for every pass. Capture a front and side view for mode
 | Verified so far | Still open |
 | --- | --- |
 | Xion, Kairi, and Axel share the primary move-binding path across Friends and Arena. | Full move-by-move campaign comparison and Network Versus guest parity. |
-| Desktop CPU Watch loaded and rendered Kairi against both compact opponent models. Riku and Dark Riku each retained the same 227-joint skeleton and material slots. The compact and previous silhouettes overlapped 97.5–98.1% across front and side idle, Crosscut contact, and Guard samples. | Full-clip rigging, grip, and recovery review across all appearances, plus Network Versus and iPhone runs. |
+| Desktop CPU Watch loaded and rendered Kairi against both compact opponent models. Riku and Dark Riku each retained the same 227-joint skeleton and material slots. These lighter meshes resolved the desktop load crash against Kairi and keep their collision and move data. The compact and previous silhouettes overlapped 97.5–98.1% across front and side idle, Crosscut contact, and Guard samples. | Full-clip rigging, grip, and recovery review across all appearances, plus Network Versus and iPhone runs. |
 | Riku and Dark Riku retained identical baked weapon geometry, weighting, and 227-joint skeletons. All 12 shared clips decoded, with 336 poses per appearance. | Judge hand contact and clipping through each move for the rest of the roster. |
 | On Kairi, reviewed idle and run boots and hand close-ups in four attack clips. Applied a closed right-hand grip to 344 poses across nine attack clips. The weapon track and attack events were byte-identical. The Friends fixture loaded both versions of the pack. | Review the stock idle stance and compare weapon contact in live campaign, both Versus seats, and on iPhone. |

@@ -1,4 +1,4 @@
-# KH2 Arena contributor handoff
+# KH2 Arena contributor notes
 
 The design target is for Roxas, Xion, Sora, Kairi, Riku, and Axel to feel and play the same in campaign and Arena wherever those fighters are supported. Match settings can change starting HP, time, and competitive damage. Keep the core move timings, input behavior, and animation identity consistent. Riku appearances are meant to share one moveset. Kairi and Riku have no Drive Forms. Roster availability varies by mode and installed packs.
 
@@ -22,7 +22,7 @@ See the [Arena backlog](BACKLOG.md) for the verification checklist and open game
 - Axel can equip chakrams in the campaign. Arena Axel uses the Keyblade. Sora does not have a dedicated Arena slot in this snapshot.
 - A fresh clone built on Linux with the inputs below and passed the full runtime self-test, including all 114 Arena checks. The Friends fixture passed in the development workspace, and Xion's campaign and Arena runs loaded the same moveset. The Arena run was a short desktop smoke test. This snapshot was not installed on iPhone.
 - Preserve wire compatibility and host-authoritative health. Check that the HUD reflects actual HP, the match only ends when the rules call for it, and rematch/reset clears old hits and queued input.
-- The replay scripts under `proof/` are source examples. Some require other local project inputs and paths. Raw captures and local test output are stored outside this GitHub snapshot.
+- The replay scripts under `proof/` are source examples. Some need inputs from other project folders next to this repo. Raw captures and local test output are stored outside this GitHub snapshot.
 
 ## Checks you can run from this clone
 
@@ -48,4 +48,4 @@ KH_APP_HOME="$run/home" KH_TMPDIR="$run/tmp" \
     KH_EXE=/path/to/kh2fm.exe KHNMC_DATA=/path/to/data ./fl/khnmc-iospaths --selftest
 ```
 
-Keep game files, binaries, signing material, private machine handoffs, and raw captures out of Git. Use a fresh clone for work that refers to the rewritten `dexedrne` GitHub histories.
+Keep game files, binaries, signing material and raw captures out of Git.
