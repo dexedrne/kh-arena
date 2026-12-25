@@ -21,7 +21,7 @@ It is an early preview. Menus and combat have automated tests, live play and onl
 
 ## play a friend
 
-Both PCs need the same zip, on the same network.
+Both PCs need the same zip and have to be on the same network.
 
 1. On one PC with Python 3, copy `relay.py` out of the zip and run `py -3 relay.py --bind 192.168.0.10` in PowerShell, with that PC's own address. Keep it running. It uses UDP port 39751.
 2. On both PCs close the game and Mods Manager. In PowerShell run `$env:KHNMC_COOP_RELAY = "192.168.0.10"`, start Mods Manager from that window, then Build and Run.
