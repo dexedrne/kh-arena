@@ -15,7 +15,7 @@ for name in ("looks","rmc","logos"):
     (docs/name).symlink_to(root/"docs"/name)
 (out/"tmp").mkdir()
 fl=root/"fl"
-source=(work/"rmc-riku-imagegen-hud/proof/gauge-damage.route").read_text()
+source=(work/"rmc-riku-hud/proof/gauge-damage.route").read_text()
 press=lambda key:f"+1 +3 {key}\n@wait frames 9\n"
 entry=source.split(press("B")*2+press("DPAD_LEFT"))[0]
 watch="--watch" in sys.argv

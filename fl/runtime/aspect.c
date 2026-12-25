@@ -296,7 +296,7 @@ void kh_screen_check_counts(u64 *presents,u64 *bad){ if(presents) *presents=scr_
  * phone sizes).  At r = 1 (16:9 or wider) each of them writes nothing at all: an exact pass-through.  With KHNMC_ASPECT unset or pc
  * they are pass-throughs too (one flag test), and so are the M-only hooks without KHNMC_ASPECT_LOG=2.
  *
- * H2 (plan 4.4 as corrected by the skeptic, section 11 finding 1): the map pass f_186920 and the effect pass f_2bd190 cull with the
+ * H2 (plan 4.4 as corrected by the verification, section 11 finding 1): the map pass f_186920 and the effect pass f_2bd190 cull with the
  * clip matrix cam+0x84 that f_19c820 builds with the 16:9 half-height 208; halfH reaches only m11 = cam+0x84+0x14 = cam+0x98
  * (0x19c8b0), so the Vert+ clip is the PC clip with that float divided by r.  Around each call: save the 4 bytes at cam+0x98, write
  * (float)(saved / r), call the lifted body, put the saved bytes back.  If the body itself wrote cam+0x98 (it is found holding neither
@@ -1244,8 +1244,8 @@ int kh_hide_dk_draw(KCtx *g){
 /* ==== owner 2026-11-25: the HP gauge (and its ring) above Axel's HUD portrait =========================================
  * In the field HUD the player gauge's face dk::FACE is drawn after the HP bar dk::GAUGE_ONE and its ring dk::CIRCLE_MASK /
  * dk::SECTOR_MASK (all dk group 3, one widget: the boxes measured in the draw log M are in the class table h3cls below),
- * so Axel's hair covers the HP arc (owner's picture /home/alex/work/khnmc-portrait-menus/owner-shots/field-axel-hud.png; the hair
- * sits in the gauge's band at 42 of its 131 degrees, /home/alex/work/khnmc-portrait-defaults/proof/ring-measure.txt).  The owner
+ * so Axel's hair covers the HP arc (owner's picture; the hair sits in the gauge's
+ * band at 42 of its 131 degrees, measured).  The owner
  * rejected cropping the portrait and chose the draw order instead: the face first, then the bar and its ring.
  * The dk loop f_166640 draws the objects of one pass in the order of the manager's linked list: [manager+0x18] = the first object
  * (no id names it), [obj+0xc] = the id of the next object, f_4ad270(id) = that object, id 0 = the end (runtime/xion_swap.c's

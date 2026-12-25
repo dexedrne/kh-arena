@@ -1,4 +1,4 @@
-# runtime-v0 build (run on bl2: make -j8).  Layout:  src/runtime/*.c (this tree)  lifter-rt/ (snapshot of tools/rt)  lifted/ (generated: shards lib, gen/*.c)
+# runtime-v0 build (run on build-host: make -j8).  Layout:  src/runtime/*.c (this tree)  lifter-rt/ (snapshot of tools/rt)  lifted/ (generated: shards lib, gen/*.c)
 # usage: make            -> ./khnmc  (links libkh2lifted.a built by the lifter's ninja)
 #        make arm64check -> compile-only check of the runtime sources for arm64 (clang, on the Mac mini)
 #
@@ -251,11 +251,11 @@ MOD_STATIC_REPLACED = 3f29e0
 # the PC game does not have (tools/check_mod_static_link.py --dll-replaces fails the build).
 MOD_DLL_REPLACES = 3a9cf0 3c4b80 351390 2fc860 2fc4e0 3ed7d0 3c12f0 1f9a80 3f29e0 3f27d0 15aba0 15aab0 153850 3edf90
 GEN ?= $(ROOT)/gen
-MOD_EDITS ?= /home/alex/projects/kh2-nmc-analysis/scratch/mod-gummi/edit_list.json
+MOD_EDITS ?= /home/user/projects/kh2-nmc-analysis/scratch/mod-gummi/edit_list.json
 MOD_EXE ?= $(ROOT)/pc/kh2fm.exe
-KH_UNIVERSE ?= /home/alex/projects/kh2-nmc-analysis/scratch/universe
-KHLIFT ?= /home/alex/projects/khnmc-decomp-edition/tools/khlift
-KHLIFT_PY ?= /home/alex/projects/kh2-nmc-analysis/scratch/S2-lifter/venv/bin/python
+KH_UNIVERSE ?= /home/user/projects/kh2-nmc-analysis/scratch/universe
+KHLIFT ?= /home/user/projects/khnmc-decomp-edition/tools/khlift
+KHLIFT_PY ?= /home/user/projects/kh2-nmc-analysis/scratch/S2-lifter/venv/bin/python
 FILE_HOOKS += $(MOD_STATIC_FUNCS)
 CFLAGS += -I$(GEN)
 LIFTOBJ += $(O)/mod_static_lifted.o
@@ -271,22 +271,22 @@ MOD_LIFT_CHAINED = $(MOD_STATIC_CHAINED) $(MOD_STATIC_REPLACED)
 # mechanism (a third function table, kh_mod_moose_fn_table).  runtime/moose.c owns f_<rva> of both and runs mod_f_<rva> when the ini
 # turns the patch on, orig_f_<rva> when it does not (the link check's --choice class).
 MOD_MOOSE_FUNCS = 92680 2b4590
-MOD_MOOSE_DLL ?= /home/alex/projects/SillyBillyMod1/dll/KH2Moose.dll
+MOD_MOOSE_DLL ?= /home/user/projects/SillyBillyMod1/dll/KH2Moose.dll
 MOD_MOOSE_EDITS = $(GEN)/mod_moose_edits.json
 MOD_LIFT_FUNCS += $(MOD_MOOSE_FUNCS)
 MOD_LIFT_CHAINED += $(MOD_MOOSE_FUNCS)
 FILE_HOOKS += 92680
 FILE_HOOKS += 13f900
 MOD_EXTRA_EDITS = --extra-edits $(MOD_MOOSE_EDITS)
-MOD_TWEAKS_DLL ?= /home/alex/projects/SillyBillyMod1/dll/KH2Tweaks_Refactor.dll
+MOD_TWEAKS_DLL ?= /home/user/projects/SillyBillyMod1/dll/KH2Tweaks_Refactor.dll
 # FILE_HOOKS can name an RVA twice (a runtime hook that forwards to a re-lifted body is in two sub-lists): the hook tools get each RVA once
 HOOKS_UNIQ = $(sort $(FILE_HOOKS))
 all: $(BIN)
 # Optional vkd3d graphics backend (KHNMC_GFX=vkd3d: runtime/gfx_vkd3d.c, KHNMC_GFX=vkd3dw: runtime/gfx_wrap.c on the shared part of
 # gfx_vkd3d.c): compiled in when the vkd3d libraries exist under VKD3D_PREFIX (make GFX_VKD3D=0 compiles it out: both are then named
 # fatals).  Only gfx_vkd3d.o and gfx_wrap.o depend on the switch; the stamp relinks.
-VKD3D_PREFIX ?= /home/alex/work/khnmc-deps/vkd3d/usr
-VKHEADERS_PREFIX ?= /home/alex/work/khnmc-deps/vkheaders/usr
+VKD3D_PREFIX ?= /home/user/work/khnmc-deps/vkd3d/usr
+VKHEADERS_PREFIX ?= /home/user/work/khnmc-deps/vkheaders/usr
 ifneq ($(wildcard $(VKD3D_PREFIX)/lib/libvkd3d.so),)
 GFX_VKD3D ?= 1
 else

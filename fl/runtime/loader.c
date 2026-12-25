@@ -26,7 +26,7 @@ extern int kh_cnt_init_xi, kh_cnt_init_xc;
 #if KH_IOS_PATHS
 static char exe_path[1024];                   /* always from KH_EXE: host_env.c sets the app container default (Documents/kh2fm.exe) */
 #else
-static char exe_path[1024]="/home/alex/projects/kh2-nmc-analysis/pc/kh2fm.exe";
+static char exe_path[1024]="/home/user/projects/kh2-nmc-analysis/pc/kh2fm.exe";
 #endif
 const char *kh_game_image_path(void){ return exe_path; }
 static const char *entry_mode="crt";

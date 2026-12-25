@@ -9,13 +9,13 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/home/alex/work/rmc-coop/net")
+work=Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(work/"rmc-coop/net"))
 from relay import Relay
 
 job=Path(sys.argv[1]).resolve()
 run=Path(sys.argv[2]).resolve()
 run.mkdir()
-work=Path("/home/alex/work")
 start=(work/"rmc-kairi/proof/practice.route").read_text().split("@select title-choice 3")[0]
 start+="@select title-choice 3\n"
 def press(button):
@@ -49,10 +49,10 @@ def launch(role,route):
     path=root/"route";path.write_text(route)
     sock,link=socket.socketpair(type=socket.SOCK_DGRAM)
     links[role]=link
-    env=dict(os.environ,TMPDIR="/home/alex/work/tmpdir",KH_APP_HOME=str(root/"home"),KH_TMPDIR=str(root/"tmp"),
+    env=dict(os.environ,TMPDIR=str(work/"tmpdir"),KH_APP_HOME=str(root/"home"),KH_TMPDIR=str(root/"tmp"),
              KH_EXE=str(job/"fl/pc/kh2fm.exe"),KHNMC_DATA=str(job/"fl/data-full"),
-             KHNMC_PKGDIR="/home/alex/work/khnmc-host-assets/pc-out",KHNMC_TEST_CHEAT_LOG="1",
-             KHNMC_HD_MODLIST="/home/alex/work/rmc-title/proof/current/modlist.txt",KHNMC_HD_PACKAGES="none",
+             KHNMC_PKGDIR=str(work/"khnmc-host-assets/pc-out"),KHNMC_TEST_CHEAT_LOG="1",
+             KHNMC_HD_MODLIST=str(work/"rmc-title/proof/current/modlist.txt"),KHNMC_HD_PACKAGES="none",
              KHNMC_ROUTE_END="exit",KHNMC_INPUT_SCRIPT=str(path),KHNMC_COOP_FD=str(sock.fileno()),
              KHNMC_ROUTE_TRACE="2",KHNMC_GFX="vkd3dw",KHNMC_GFX_DRIVER="lavapipe",KHNMC_SCREEN="800x600",
              LP_NUM_THREADS="3",

@@ -6,7 +6,7 @@ import sys
 import numpy as np
 
 root = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(root.parent / "khnmc-codex-fl/tools/xion"))
+sys.path.insert(0, str(root.parent / "nmc-recomp/tools/runtime/xion"))
 from mdlx import Archive, Model
 
 variant = Archive((root / "fl/data-full/obj/P_EH000.mdlx").read_bytes())

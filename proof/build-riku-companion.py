@@ -16,7 +16,7 @@ archive.members[4], archive.members[7] = companion.roxas_model(archive)
 
 tiles = []
 for expression in ("healthy", "injured", "exhausted"):
-    with Image.open(root.parent / f"rmc-riku-imagegen-hud/art/riku-{expression}.png") as image:
+    with Image.open(root.parent / f"rmc-riku-hud/art/riku-{expression}.png") as image:
         face = image.convert("RGBA")
     face = face.crop(face.getchannel("A").getbbox())
     face.thumbnail((64, 64), Image.Resampling.LANCZOS)

@@ -19,7 +19,7 @@ for name in ("looks","rmc","logos"):
 (out/"tmp").mkdir()
 boss="--boss" in sys.argv
 capture_counter=boss and fighter=="Riku" and "--render" in sys.argv
-source=Path("/home/alex/work/rmc-riku-imagegen-hud/proof")/("gauge-damage.route" if boss else "gauge-live/route")
+source=work/"rmc-riku-hud/proof"/("gauge-damage.route" if boss else "gauge-live/route")
 route=source.read_text().split("@goto object")[0]
 press=lambda key:f"+1 +3 {key}\n@wait frames 9\n"
 if boss and "--render" in sys.argv:

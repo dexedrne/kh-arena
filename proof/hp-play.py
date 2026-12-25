@@ -26,7 +26,7 @@ combo_close_dash="--combo-close-dash" in sys.argv
 combo_dash="--combo-dash" in sys.argv or combo_close_dash
 combo_retry="--combo-retry" in sys.argv
 mp_reset="--mp-reset" in sys.argv
-source=Path("/home/alex/work/rmc-riku-imagegen-hud/proof")/("gauge-damage.route" if boss else "gauge-live/route")
+source=work/"rmc-riku-hud/proof"/("gauge-damage.route" if boss else "gauge-live/route")
 route=source.read_text().split("@goto object")[0]
 if boss and "--render" in sys.argv:
     options=route.index("@wait field")
@@ -54,7 +54,7 @@ else:
 if not capture_counter:
     route+="@press B until frames 130 every 17 hold 4 timeout 280\n@wait frames 20\n"
 if "--critical" in sys.argv:
-    route=(work/"rmc-riku-imagegen-hud/proof/gauge-critical-settle.route").read_text()
+    route=(work/"rmc-riku-hud/proof/gauge-critical-settle.route").read_text()
     setup,field=route.split("@wait field",1)
     up="+1 +3 DPAD_UP\n@wait frames 9\n"
     confirm="+1 +3 B\n@wait frames 9\n"
