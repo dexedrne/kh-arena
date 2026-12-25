@@ -10,7 +10,7 @@ You need the Steam KH 1.5+2.5 collection and [OpenKH Mods Manager](https://openk
 2. In Mods Manager press **+**, choose **Select and install Mod Archive** and pick the zip. Enable it, and disable Roxas May Cry, NMC and older Friends builds.
 3. Choose **Mod Loader → Build and Run**, then **Arena** in the title menu. **B** attacks and **A** jumps.
 
-It is an early preview. Menus and combat have automated tests, live play and online matches on Windows still need a hands-on pass.
+It is an early preview. Menus and combat have automated tests. Live play and online matches on Windows still have to be tested by hand.
 
 ## modes
 
